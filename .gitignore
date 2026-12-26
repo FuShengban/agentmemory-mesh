@@ -7,3 +7,5 @@
 !meshlib/*.py
 !manage.ps1
 !test_journal.py
+!shadow.py
+!test_shadow.py
