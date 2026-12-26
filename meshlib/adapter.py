@@ -1,0 +1,71 @@
+"""AgentMemory mesh wire formats. Reject ambiguous success responses."""
+from datetime import datetime
+from urllib.parse import urlencode
+from .transport import LOCAL, Failure
+
+SCOPES = ("memories", "actions", "semantic", "procedural", "relations", "graphNodes", "graphEdges")
+
+
+def export(api, peer, since, cursor):
+    query = dict(since=since, limit=500)
+    if cursor:
+        query["cursor"] = cursor
+    page = api(peer, "export?" + urlencode(query))
+    nxt = page.get("nextCursor")
+    if nxt is not None and (not isinstance(nxt, str) or not nxt):
+        raise Failure("invalid cursor")
+    if (page.get("success", True) is not True or page.get("ok", True) is not True
+            or set(page) - set(SCOPES) - {"nextCursor", "success", "ok"}
+            or not all(isinstance(page.get(k), list) for k in SCOPES)):
+        raise Failure("unsupported export schema")
+    return {k: page[k] for k in SCOPES}, nxt
+
+
+def identity(scope, item):
+    if not isinstance(item, dict):
+        raise Failure("invalid record")
+    fields = ["id"]
+    ts = item.get("updatedAt")
+    if scope == "relations":
+        fields = ["sourceId", "targetId", "type"]
+        ts = item.get("createdAt")
+    elif scope == "graphEdges":
+        fields += ["sourceNodeId", "targetNodeId", "type"]
+        ts = item.get("createdAt")
+    elif scope == "graphNodes":
+        fields.append("type")
+        ts = ts or item.get("createdAt")
+        if not isinstance(item.get("name"), str) or not isinstance(item.get("properties"), dict):
+            raise Failure("invalid node")
+    if not all(isinstance(item.get(k), str) and item[k] for k in fields):
+        raise Failure("invalid identity")
+    try:
+        date = datetime.fromisoformat(ts)
+        if date.tzinfo is None:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise Failure("invalid record time") from None
+    key = [item[k] for k in fields] if scope == "relations" else item["id"]
+    return key, round(date.timestamp() * 1000)
+
+
+def receive(payload, api):
+    n = sum(map(len, payload.values()))
+    if not n:
+        return 0
+    try:
+        result = api(LOCAL, "receive", payload)
+    except Failure as exc:
+        if str(exc) != "HTTP 413" or n < 2:
+            raise
+        left, right = {}, {}
+        cut = n // 2
+        for key, rows in payload.items():
+            left[key], right[key] = rows[:cut], rows[cut:]
+            cut = max(0, cut - len(rows))
+        return receive(left, api) + receive(right, api)
+    count = result.get("accepted")
+    if (result.get('success') is not True or type(count) is not int or not 0 <= count <= n or result.get("error") or
+            result.get("errors") or result.get("rejected") or result.get("ok") is False):
+        raise Failure("invalid acknowledgement")
+    return count

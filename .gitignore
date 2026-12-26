@@ -1,0 +1,8 @@
+*
+!.gitignore
+!README.md
+!mesh.py
+!test_mesh.py
+!meshlib/
+!meshlib/*.py
+!manage.ps1
