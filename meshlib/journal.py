@@ -1,0 +1,232 @@
+"""Private local replica index, durable sequence log and inbound acknowledgements."""
+import json
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone, timedelta
+from threading import RLock
+
+from . import adapter, conflict
+from .transport import Failure, LOCAL, request
+from .state import stamp
+
+START = "1970-01-01T00:00:00.000Z"
+PAGE = 64
+MAX_BYTES = 16 * 1024 * 1024
+
+
+def encode(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def describe(scope, row):
+    if scope not in adapter.SCOPES:
+        raise Failure("unknown collection")
+    ident, ts = adapter.identity(scope, row)
+    return conflict.digest([scope, ident]), ts, conflict.digest(row)
+
+
+def open_db(path):
+    db = sqlite3.connect(path, timeout=20, check_same_thread=False)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=FULL")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS journal_meta(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT,
+            head INTEGER, floor INTEGER, scanned TEXT, complete REAL);
+        CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, k TEXT);
+        CREATE TABLE IF NOT EXISTS current_rows(
+            k TEXT PRIMARY KEY, scope TEXT, ts INTEGER, hash TEXT, body BLOB,
+            rev INTEGER, origin TEXT);
+        CREATE TABLE IF NOT EXISTS offsets(
+            peer TEXT PRIMARY KEY, epoch TEXT, seq INTEGER, audited REAL, checked REAL);
+        CREATE TABLE IF NOT EXISTS collisions(
+            k TEXT, local_hash TEXT, other_hash TEXT, peer TEXT,
+            PRIMARY KEY(k,local_hash,other_hash,peer));
+        CREATE TABLE IF NOT EXISTS scan_progress(
+            singleton INTEGER PRIMARY KEY, since TEXT, cursor TEXT, boundary TEXT, full INTEGER,
+            initial INTEGER);
+        CREATE TABLE IF NOT EXISTS scanned_keys(k TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS scan_cursors(cursor TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS health(
+            name TEXT PRIMARY KEY, at REAL, outcome TEXT);
+    """)
+    with db:
+        db.execute("INSERT OR IGNORE INTO journal_meta VALUES(1,?,0,0,NULL,0)", (uuid.uuid4().hex,))
+    return db
+
+
+class Journal:
+    def __init__(self, path, api=request, retain=50000):
+        self.db = open_db(path)
+        self.api = api
+        self.retain = max(1, retain)
+        self.lock = RLock()
+        self.writer = RLock()
+        self.scan_lock = RLock()
+        self.roots = {}
+
+    def close(self):
+        with self.writer, self.lock:
+            self.db.close()
+
+    def meta(self):
+        with self.lock:
+            return self.db.execute("SELECT epoch,head,floor,scanned,complete FROM journal_meta").fetchone()
+
+    def status(self, name, outcome):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO health VALUES(?,?,?)", (name, time.time(), outcome))
+
+    def _put(self, key, scope, ts, digest, row, origin):
+        # The event references the current version. Superseded versions remain
+        # numbered but carry no payload. A later sequence always covers them.
+        _, head, previous_floor, _, _ = self.meta()
+        rev = head + 1
+        raw = encode(row)
+        if len(raw) > MAX_BYTES - 4096:
+            raise Failure("record exceeds transfer limit")
+        floor = max(previous_floor, rev - self.retain)
+        self.db.execute("UPDATE journal_meta SET head=?,floor=?", (rev, floor))
+        self.db.execute("INSERT INTO changes VALUES(?,?)", (rev, key))
+        if floor > previous_floor:
+            self.db.execute("DELETE FROM changes WHERE seq<=?", (floor,))
+        self.db.execute("INSERT OR REPLACE INTO current_rows VALUES(?,?,?,?,?,?,?)",
+                        (key, scope, ts, digest, raw, rev, origin))
+        self.roots.pop(key[:2], None)
+
+    def _select(self, page, origin):
+        accepted, ties = {}, []
+        for scope, rows in page.items():
+            for row in rows:
+                key, ts, digest = describe(scope, row)
+                prev = accepted.get(key)
+                prior = prev[1:3] if prev else self.db.execute(
+                    "SELECT ts,hash FROM current_rows WHERE k=?", (key,)).fetchone()
+                if prior:
+                    if digest == prior[1]:
+                        continue
+                    if prior[0] == ts or scope == "relations":
+                        ties.append((key, prior[1], digest, origin))
+                        continue
+                    if ts < prior[0]:
+                        continue
+                accepted[key] = (scope, ts, digest, row)
+        return accepted, ties
+
+    def ingest(self, page, origin=LOCAL, checkpoint=None):
+        # Source scans and SSE are observations. Only inbound remote rows POST.
+        # Do not hold the SQLite transaction or block HTTP readers during the POST.
+        with self.writer:
+            with self.lock:
+                changes, ties = self._select(page, origin)
+            if origin != LOCAL and changes:
+                payload = {}
+                for scope, _, _, row in changes.values():
+                    payload.setdefault(scope, []).append(row)
+                count = adapter.receive(payload, self.api)
+                if count != len(changes):
+                    # A count alone cannot tell a lost reply from a newer local row.
+                    self.verify(changes)
+            with self.lock, self.db:
+                for k, args in changes.items():
+                    self._put(k, *args, origin)
+                self.db.executemany("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)", ties)
+                if checkpoint:
+                    self._save(*checkpoint)
+            return len(changes), len(ties)
+
+    def verify(self, changes):
+        earliest = min(v[1] for v in changes.values())
+        since = stamp(datetime.fromtimestamp((earliest-1)/1000, timezone.utc))
+        cursor, seen, remaining = None, set(), set(changes)
+        while remaining:
+            page, cursor = adapter.export(self.api, LOCAL, since, cursor)
+            observed = {}
+            for scope, rows in page.items():
+                for row in rows:
+                    key, ts, digest = describe(scope, row)
+                    if key in remaining:
+                        if digest == changes[key][2]:
+                            remaining.remove(key)
+                        else:
+                            observed.setdefault(scope, []).append(row)
+            if observed:
+                self.ingest(observed)
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        if remaining:
+            raise Failure("partial receipt; retry after local verification")
+
+    def offset(self, peer):
+        with self.lock:
+            return self.db.execute("SELECT epoch,seq,audited FROM offsets WHERE peer=?", (peer,)).fetchone()
+
+    def _save(self, peer, epoch, seq, audited):
+        self.db.execute("INSERT OR REPLACE INTO offsets VALUES(?,?,?,?,?)",
+                        (peer, epoch, seq, audited, time.time()))
+
+    def save(self, peer, epoch, seq, audited):
+        with self.lock, self.db:
+            self._save(peer, epoch, seq, audited)
+
+    def items(self, bucket, after="", limit=PAGE):
+        with self.lock:
+            return self.db.execute(
+                "SELECT k,ts,hash FROM current_rows WHERE k>=? AND k<? AND k>? ORDER BY k LIMIT ?",
+                (bucket, bucket+"g", after, limit)).fetchall()
+
+    def manifest(self):
+        with self.lock:
+            for i in range(256):
+                bucket = f"{i:02x}"
+                if bucket not in self.roots:
+                    rows = self.items(bucket, limit=-1)
+                    self.roots[bucket] = conflict.digest(rows) if rows else None
+            return {k:v for k,v in self.roots.items() if v}
+
+    def scan_page(self, full=False):
+        """Read one upstream page. Persist progress only after successful ingestion."""
+        with self.scan_lock:
+            with self.lock, self.db:
+                pos = self.db.execute("SELECT since,cursor,boundary,full,initial FROM scan_progress").fetchone()
+                if not pos:
+                    _, head, _, previous, _ = self.meta()
+                    full = full or not previous
+                    since = START if full else previous
+                    bound = stamp(datetime.now(timezone.utc) - timedelta(minutes=5))
+                    pos = (since, None, bound, int(full), head)
+                    self.db.execute("INSERT INTO scan_progress VALUES(1,?,?,?,?,?)", pos)
+            since, cursor, bound, full, initial = pos
+            page, nxt = adapter.export(self.api, LOCAL, since, cursor)
+            with self.writer:
+                if nxt:
+                    with self.lock:
+                        if self.db.execute("SELECT 1 FROM scan_cursors WHERE cursor=?", (nxt,)).fetchone():
+                            with self.db:
+                                self.db.execute("DELETE FROM scanned_keys")
+                                self.db.execute("DELETE FROM scan_progress")
+                                self.db.execute("DELETE FROM scan_cursors")
+                            raise Failure("local scan cursor loop; window reset")
+                self.ingest(page)
+                with self.lock, self.db:
+                    if full:
+                        self.db.executemany("INSERT OR IGNORE INTO scanned_keys VALUES(?)",
+                            ((describe(s, r)[0],) for s, rows in page.items() for r in rows))
+                    if nxt:
+                        self.db.execute("INSERT INTO scan_cursors VALUES(?)", (nxt,))
+                        self.db.execute("UPDATE scan_progress SET cursor=?", (nxt,))
+                        return False
+                    if full:
+                        # A vanished local record is no longer advertised. Never
+                        # turn absence in a non-snapshot scan into a remote DELETE.
+                        self.db.execute("DELETE FROM current_rows WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)",
+                                        (initial,))
+                        self.roots.clear()
+                        self.db.execute("DELETE FROM scanned_keys")
+                        self.db.execute("UPDATE journal_meta SET complete=?", (time.time(),))
+                    self.db.execute("UPDATE journal_meta SET scanned=?", (bound,))
+                    self.db.execute("DELETE FROM scan_progress")
+                    self.db.execute("DELETE FROM scan_cursors")
+                    return True
