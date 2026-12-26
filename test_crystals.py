@@ -42,6 +42,18 @@ class Native:
 
 
 class CrystalTests(unittest.TestCase):
+    def test_read_only_window(self):
+        import rehearse
+        native = Native([crystal(1), crystal(2)])
+        result = rehearse.trial(journal.START, native)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["simulated_writes"], 2)
+        self.assertEqual(native.imports, 0)
+        with self.assertRaises(Failure):
+            rehearse.readonly(LOCAL, "import")
+        with self.assertRaises(Failure):
+            rehearse.readonly("remote", "crystals?limit=1")
+
     def node(self, rows=(), **kw):
         node = journal.Journal(":memory:", Native(rows), scan_crystals=True, **kw)
         self.addCleanup(node.close)
