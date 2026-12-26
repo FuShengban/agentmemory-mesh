@@ -1,0 +1,207 @@
+"""Opt-in journal service. Never expose the loopback listener without private TLS."""
+import hmac
+import json
+import os
+import sqlite3
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread, Event
+import time
+
+from . import daemon, journal, replica, scheduler, state, transport
+from .transport import Failure, LOCAL
+
+PATH = "/mesh-v1"
+DATABASE = state.ROOT / "journal.sqlite"
+
+
+@contextmanager
+def listener(store, token, port=43119, ready=None):
+    if not token or len(token) < 32 or not token.isascii() or not token.isalnum():
+        raise Failure("expected separate alphanumeric journal token of at least 32 characters")
+    auth = ("Bearer " + token).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(30)
+
+        def do_POST(self):
+            if self.path != PATH or not hmac.compare_digest(
+                    self.headers.get("Authorization", "").encode(), auth):
+                self.send_error(403)
+                return
+            if stopped.is_set() or (ready is not None and not ready.is_set()):
+                self.send_error(503)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 16384 or self.headers.get("Transfer-Encoding"):
+                    self.send_error(413)
+                    return
+                msg = json.loads(self.rfile.read(length))
+                payload = journal.encode(replica.serve(store, msg))
+            except (ValueError, TypeError, KeyError, Failure, RecursionError):
+                self.send_error(409)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    stopped = Event()
+
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, *args):
+            pass
+
+    with Server(("127.0.0.1", port), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        thread.start()
+        try:
+            yield server.server_address
+        finally:
+            stopped.set()
+            server.shutdown()
+            thread.join()
+
+
+def rpc(conn, token, msg):
+    conn.request("POST", PATH, journal.encode(msg),
+                 {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    response = conn.getresponse()
+    if response.status != 200:
+        conn.close()
+        raise Failure(f"journal HTTP {response.status}")
+    raw = response.read(journal.MAX_BYTES + 1)
+    if len(raw) > journal.MAX_BYTES:
+        raise Failure("oversized journal reply")
+    return json.loads(raw)
+
+
+def follow(store, peer, token, stop):
+    delay = 5
+    while not stop.is_set():
+        try:
+            with closing(transport.Tailnet(transport.endpoint(peer), timeout=45)) as conn:
+                result = replica.pull(store, peer, lambda msg: rpc(conn, token, msg), stop=stop)
+            store.status(peer, f"seq={result['seq']} pending={result['pending']} conflicts={result['conflicts']}")
+            delay = 5
+            stop.wait(0.2 if result["pending"] else 30)
+        except Exception as exc:
+            store.status(peer, scheduler.reason(exc))
+            stop.wait(delay)
+            delay = min(delay * 2, 300)
+
+
+def watch(store, stop, rescan, stream):
+    while not stop.is_set():
+        try:
+            for frame in stream(LOCAL):
+                if stop.is_set():
+                    return
+                if isinstance(frame, dict):
+                    with store.writer:
+                        if stop.is_set():
+                            return
+                        store.ingest(frame)
+                elif frame == b"connected":
+                    store.status("events", "connected")
+                else:
+                    rescan.set()
+            if stop.is_set():
+                return
+            store.status("events", "disconnected")
+        except Exception as exc:
+            if stop.is_set():
+                return
+            store.status("events", scheduler.reason(exc))
+        rescan.set()
+        stop.wait(60)
+
+
+def scans(store, stop, rescan, ready):
+    retry = 15
+    while not stop.is_set():
+        try:
+            rescan.clear()
+            total = time.time() - store.meta()[4] >= 86400
+            while not stop.is_set() and not store.scan_page(total):
+                stop.wait(0.1)
+            if stop.is_set():
+                return
+            ready.set()
+            store.status("scan", "ok")
+            retry = 15
+            deadline = time.monotonic() + 900
+            if stop.wait(60):
+                return
+            while not stop.is_set() and time.monotonic() < deadline and not rescan.wait(1):
+                pass
+        except Exception as exc:
+            store.status("scan", scheduler.reason(exc))
+            stop.wait(retry)
+            retry = min(300, retry * 2)
+
+
+def run(*, port=43119, api=transport.request):
+    token = os.environ.get("MESH_JOURNAL_TOKEN", "")
+    peers = json.loads((state.ROOT / "journal-peers.json").read_text("utf-8-sig"))
+    if not isinstance(peers, list) or not peers or len(peers) != len(set(peers)):
+        raise Failure("expected unique peer URLs")
+    for peer in peers:
+        transport.endpoint(peer)
+    if not token or token == transport.secret():
+        raise Failure("use a separate MESH_JOURNAL_TOKEN")
+    stop, rescan, ready = Event(), Event(), Event()
+    with state.exclusive(), state.legacy_guard(), closing(journal.Journal(DATABASE, api)) as store:
+        with listener(store, token, port=port, ready=ready):
+            daemon.STOP.unlink(missing_ok=True)
+            daemon.PID.write_text(str(os.getpid()))
+            Thread(target=daemon.monitor, args=(stop,), daemon=True).start()
+            workers = [Thread(target=scans, args=(store, stop, rescan, ready))]
+            watcher = Thread(target=watch, args=(store, stop, rescan, transport.events), daemon=True)
+            try:
+                watcher.start()
+                workers[0].start()
+                while not ready.wait(0.5):
+                    if stop.is_set():
+                        return 0
+                    if not workers[0].is_alive():
+                        raise Failure("scanner stopped")
+                for peer in peers:
+                    worker = Thread(target=follow, args=(store, peer, token, stop))
+                    worker.start()
+                    workers.append(worker)
+                while not stop.wait(1):
+                    if not all(worker.is_alive() for worker in [watcher, *workers]):
+                        raise Failure("journal worker stopped")
+            finally:
+                stop.set()
+                for worker in workers:
+                    if worker.ident is not None:
+                        worker.join()
+                watcher.join(timeout=0.25)
+                daemon.PID.unlink(missing_ok=True)
+                daemon.STOP.unlink(missing_ok=True)
+    return 0
+
+
+def show():
+    if not DATABASE.exists():
+        print("No journal history")
+        return
+    with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True)) as db:
+        print("head, retained after, scan boundary, full scan UTC:",
+              *db.execute("SELECT head,floor,scanned,datetime(complete,'unixepoch') FROM journal_meta").fetchone())
+        for row in db.execute("SELECT peer,seq,datetime(audited,'unixepoch') FROM offsets"):
+            print("peer, confirmed, last reconciliation UTC:", *row)
+        for row in db.execute("SELECT name,datetime(at,'unixepoch'),outcome FROM health"):
+            print(*row)
+        print("recorded conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])

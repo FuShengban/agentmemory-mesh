@@ -7,7 +7,7 @@ def main():
     parser = argparse.ArgumentParser(prog="mesh")
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="mode")
-    for name in ("check", "prepare", "once", "run", "stop", "status", "rollback"):
+    for name in ("journal-run", "journal-status", "check", "prepare", "once", "run", "stop", "status", "rollback"):
         commands.add_parser(name)
     commands.add_parser("doctor").add_argument("--remote", action="store_true")
     commands.add_parser("profile").add_argument("--since", required=True)
@@ -25,6 +25,12 @@ def main():
     mode = args.mode
     if mode in (None, "check", "doctor"):
         return doctor.check(getattr(args, "remote", False))
+    if mode in ("journal-run", "journal-status"):
+        from . import journal_service
+        if mode == "journal-run":
+            return journal_service.run()
+        journal_service.show()
+        return 0
     if mode == "prepare":
         with state.legacy_guard():
             state.prepare(state.migration_sources())
