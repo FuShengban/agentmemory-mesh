@@ -12,6 +12,18 @@ TOKEN = "e"*64
 
 
 class Handover(unittest.TestCase):
+    def test_resume_only_before_activation(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(h,"LIVE",Path(tmp)):
+            h.report("held",step="task-setup")
+            h.write(h.LIVE/"journal.key",TOKEN)
+            h.write(h.LIVE/"journal-peers.json",'["https://a"]')
+            self.assertEqual(h.resume_key(["a"]),TOKEN)
+            with self.assertRaises(RuntimeError):
+                h.resume_key(["different"])
+            (h.LIVE/"active").touch()
+            with self.assertRaises(RuntimeError):
+                h.resume_key(["a"])
+
     def test_four_private_listeners(self):
         with ExitStack() as stack:
             peers = [h.Exchange([j for j in range(4) if j!=i], TOKEN, "same", h.journal.START)

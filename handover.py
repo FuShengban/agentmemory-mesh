@@ -260,6 +260,18 @@ def prepare(args,hosts,leader):
     return key
 
 
+def resume_key(hosts):
+    status=json.loads((LIVE/"handover.json").read_text())
+    check(status.get("stage")=="held" and status.get("step")=="task-setup","wrong restart stage")
+    check(set(p.name for p in LIVE.iterdir())=={"handover.json","journal.key","journal-peers.json"},
+          "unexpected restart state")
+    check(json.loads((LIVE/"journal-peers.json").read_text())==["https://"+host for host in hosts],
+          "peer list changed")
+    key=(LIVE/"journal.key").read_text("ascii")
+    check(len(key)==64 and all(c in "abcdef0123456789" for c in key),"unexpected key")
+    return key
+
+
 def execute(args):
     check(os.name=="nt" and sys.version_info>=(3,11),"requires Windows and Python 3.11+")
     check(len(args.session)==16 and all(c in "0123456789abcdef" for c in args.session),"invalid session")
@@ -280,18 +292,25 @@ def execute(args):
     args.worker = args.worker.resolve(strict=True)
     args.store = args.store.resolve(strict=True)
     check(args.store.name=="state_store.db" and args.store.is_dir(),"unknown storage")
-    report("restore-test")
-    with tempfile.TemporaryDirectory(dir=LIVE) as tmp:
-        recovery.probe(args.iii,args.worker,Path(tmp))
-        recovery.drill(args.iii,args.worker,Path(tmp),args.store)
-    token = prepare(args,hosts,args.coordinator)
+    if args.resume_setup:
+        token = resume_key(hosts)
+    else:
+        report("restore-test")
+        with tempfile.TemporaryDirectory(dir=LIVE) as tmp:
+            recovery.probe(args.iii,args.worker,Path(tmp))
+            recovery.drill(args.iii,args.worker,Path(tmp),args.store)
+        token = prepare(args,hosts,args.coordinator)
     identity = conflict.digest([args.session,args.roster,args.revision,args.start])
     exchange = Exchange(hosts,token,identity,args.start)
     if not args.lead:
         wait(lambda: coordinator_ready(exchange,args.coordinator),300)
     report("task-setup")
-    powershell("-File",str(CODE/"journal-task.ps1"),"install","-StartAfter",args.start,
-               "-LoginOnly","-Staged","-PythonPath",sys.executable)
+    python = Path(sys.executable).with_name("python.exe")
+    if not args.resume_setup:
+        powershell("-File",str(CODE/"journal-task.ps1"),"install","-StartAfter",args.start,
+                   "-LoginOnly","-Staged","-PythonPath",str(python))
+    else:
+        run(str(python),"-B","-E","-s","journal_task.py","--staged","--check","--start-after",args.start)
     powershell("-Command", """$ErrorActionPreference='Stop'
     $t=Get-ScheduledTask -TaskPath '\\' -TaskName AgentMemoryMeshJournal
     if($t.State -ne 'Ready' -or $t.Actions[0].Arguments -notlike '* --staged'){throw 'not ready'}""")
@@ -341,9 +360,14 @@ if __name__=="__main__":
     for flag in ("iii","worker","store"):
         parser.add_argument("--"+flag,type=Path,required=True)
     parser.add_argument("--lead",action="store_true")
+    parser.add_argument("--resume-setup",action="store_true")
     args=parser.parse_args()
-    LIVE.mkdir()
-    recovery.private_workspace(LIVE)
+    if not args.resume_setup:
+        LIVE.mkdir()
+        recovery.private_workspace(LIVE)
+    else:
+        check(LIVE.resolve()==LIVE and not (LIVE/"active").exists(),"cannot resume")
+        resume_key(phase2.peers(args.staging,args.roster))
     try:
         execute(args)
     except Exception as exc:
