@@ -4,7 +4,12 @@ import ipaddress
 import json
 import os
 import re
+from queue import Queue, Empty, Full
+from threading import Event, Thread
 import socket
+import time
+from email.utils import parsedate_to_datetime
+from datetime import timedelta
 import ssl
 from pathlib import Path
 from contextlib import contextmanager
@@ -69,8 +74,13 @@ def response(base, path, data=None, timeout=180):
         conn.close()
 
 
+class Reply(dict):
+    source_start = None
+
+
 def request(base, route, data=None):
     path = route if route == "health" else "mesh/" + route
+    started = time.monotonic()
     with response(base, path, data, 10 if route == "health" else 180) as result:
         raw = result.read(16_777_217)
         if len(raw) > 16_777_216:
@@ -78,10 +88,20 @@ def request(base, route, data=None):
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise Failure("invalid response")
-        return value
+        reply = Reply(value)
+        if route.startswith("export?") and result.headers.get("Date"):
+            remote = parsedate_to_datetime(result.headers["Date"])
+            if remote.tzinfo is not None:
+                reply.source_start = remote - timedelta(seconds=time.monotonic() - started)
+        return reply
 
 
-def frames(stream):
+SCOPES = {b"memory": "memories", b"action": "actions",
+          b"semantic": "semantic", b"procedural": "procedural"}
+
+
+def frames(stream, direct=True):
+    """Read complete 0.9.40 rows only. Other supported changes request a scan."""
     kind = b""
     while line := stream.readline(1048577):
         if len(line) > 1048576:
@@ -89,27 +109,84 @@ def frames(stream):
         if line.startswith(b"event:"):
             kind = line[6:].strip()
         elif line.startswith(b"data:") and kind:
-            if kind in (b"memory.created", b"memory.updated"):
-                data = json.loads(line[5:])["data"]
-                record = data.get("memory")
-                if (isinstance(record, dict) and record.get("id") == data.get("memoryId")
-                        and record.get("updatedAt") == data.get("updatedAt")):
-                    yield record
-                else:
-                    yield b"memory"
-            else:
-                yield kind.split(b".")[0]
+            entity, _, op = kind.partition(b".")
             kind = b""
+            if entity not in SCOPES:
+                continue
+            if direct and op in (b"created", b"updated"):
+                data = json.loads(line[5:])["data"]
+                row = data.get(entity.decode())
+                key = "memoryId" if entity == b"memory" else "id"
+                if (isinstance(row, dict) and row.get("id") and row["id"] == data.get(key)
+                        and row.get("updatedAt") and
+                        (entity != b"memory" or row["updatedAt"] == data.get("updatedAt"))):
+                    yield SCOPES[entity], row
+                    continue
+            yield entity
         elif not line.strip():
             kind = b""
 
 
+def batches(source, interval=0.075, limit=64):
+    """A bounded reader allows a sparse stream to flush without waiting for a heartbeat."""
+    inbox = Queue(maxsize=limit)
+    closed = Event()
+    end = object()
+
+    def put(value):
+        while not closed.is_set():
+            try:
+                inbox.put(value, timeout=0.2)
+                return True
+            except Full:
+                pass
+        return False
+
+    def read():
+        try:
+            for value in source:
+                if not put(value):
+                    return
+        except Exception as exc:
+            put(exc)
+        finally:
+            put(end)
+
+    Thread(target=read, daemon=True).start()
+    try:
+        while True:
+            item = inbox.get()
+            batch = {}
+            deadline = time.monotonic() + interval
+            for index in range(limit):
+                if not isinstance(item, tuple):
+                    break
+                scope, row = item
+                batch.setdefault(scope, []).append(row)
+                item = None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or index == limit - 1:
+                    break
+                try:
+                    item = inbox.get(timeout=remaining)
+                except Empty:
+                    break
+            if batch:
+                yield batch
+            if item is end:
+                return
+            if isinstance(item, Exception):
+                raise item
+            if isinstance(item, bytes):
+                yield item
+    finally:
+        closed.set()
+
+
 def events(base):
-    # Only accept full event bodies from the reviewed wire version.
     direct = request(base, "health").get("version") == "0.9.40"
     with response(base, "viewer/events", timeout=90) as stream:
         if stream.headers.get_content_type() != "text/event-stream":
             raise Failure("SSE unavailable")
         yield b"connected"
-        for frame in frames(stream):
-            yield b"memory" if isinstance(frame, dict) and not direct else frame
+        yield from batches(frames(stream, direct))

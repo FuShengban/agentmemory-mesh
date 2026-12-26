@@ -6,11 +6,22 @@ from .transport import LOCAL, Failure
 SCOPES = ("memories", "actions", "semantic", "procedural", "relations", "graphNodes", "graphEdges")
 
 
-def export(api, peer, since, cursor):
-    query = dict(since=since, limit=500)
+def export(api, peer, since, cursor, *, clock=None):
+    query = dict(since=since, limit=5000)
     if cursor:
         query["cursor"] = cursor
-    page = api(peer, "export?" + urlencode(query))
+    # Every page causes another collection scan. Preserve the same cursor
+    # when reducing the row limit for unusually large responses.
+    while True:
+        try:
+            page = api(peer, "export?" + urlencode(query))
+            break
+        except Failure as exc:
+            if str(exc) not in {"response too large", "HTTP 413"} or query["limit"] == 1:
+                raise
+            query["limit"] = max(1, query["limit"] // 2)
+    if clock is not None and getattr(page, "source_start", None):
+        clock.append(page.source_start)
     nxt = page.get("nextCursor")
     if nxt is not None and (not isinstance(nxt, str) or not nxt):
         raise Failure("invalid cursor")

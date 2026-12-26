@@ -32,11 +32,13 @@ def watch(peer, wake, stop, stream, connected, api):
                         connected.set()
                         stream_status(db, peer, "connected")
                     elif isinstance(frame, dict):
-                        accepted = core.apply_event(db, peer, frame, api, stop)
-                        stream_status(db, peer, "event", 1, accepted)
+                        accepted = core.apply_events(db, peer, frame, api, stop)
+                        stream_status(db, peer, "event", sum(map(len, frame.values())), accepted)
                     elif frame in {b"memory", b"action", b"semantic", b"procedural"}:
                         wake.set()
                 if not stop.is_set():
+                    if connected.is_set():
+                        wake.set()
                     stream_status(db, peer, "disconnected")
             except Exception as exc:
                 if connected.is_set():
@@ -47,13 +49,13 @@ def watch(peer, wake, stop, stream, connected, api):
             stop.wait(60)
 
 
-def wait_idle(wake, stop, connected):
+def wait_idle(wake, stop, connected, elapsed=60):
     began = time.monotonic()
     while not stop.is_set():
         if time.monotonic() - began >= (900 if connected.is_set() else 300):
             break
         if wake.wait(1):
-            stop.wait(3)
+            stop.wait(max(3, 60 - elapsed - (time.monotonic() - began)))
             break
 
 
@@ -107,7 +109,9 @@ def worker(peer, start, stop, once, api=request, stream=events):
                 stop.wait(0.25)
                 continue
             # Coalesce bursts. A notification during export stays set.
-            wait_idle(wake, stop, connected)
+            # Memory events bypass this throttle. Bursts of other notifications
+            # must not force continuous full-collection scans.
+            wait_idle(wake, stop, connected, elapsed)
 
 
 def run(jobs, stop, once, api=request, stream=events):

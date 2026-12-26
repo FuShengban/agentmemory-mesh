@@ -184,11 +184,11 @@ class Tests(unittest.TestCase):
         archive = self.root / "release.zip"
         with zipfile.ZipFile(archive, "w") as z:
             for file in Path("meshlib").glob("*.py"):
-                z.writestr(file.as_posix(), file.read_bytes().replace(b'VERSION = "0.0.1"', b'VERSION = "0.0.2"'))
+                z.writestr(file.as_posix(), file.read_bytes().replace(b'VERSION = "0.0.2"', b'VERSION = "0.0.3"'))
         with self.assertRaises(transport.Failure):
             updater.release(archive, "wrong", True, self.root)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(updater.release(archive, digest, True, self.root), "0.0.2")
+        self.assertEqual(updater.release(archive, digest, True, self.root), "0.0.3")
         pointer = self.root / "active.json"
         self.assertEqual(json.loads(pointer.read_text())["active"], digest)
         env = dict(os.environ, USERPROFILE=str(self.root), HOME=str(self.root))
@@ -200,9 +200,9 @@ class Tests(unittest.TestCase):
         (self.root / "releases").rename(managed / "releases")
         pointer.rename(managed / "active.json")
         pointer = managed / "active.json"
-        self.assertEqual(launch("--version"), "0.0.2")
+        self.assertEqual(launch("--version"), "0.0.3")
         launch("rollback")
-        self.assertEqual(launch("--version"), "0.0.1")
+        self.assertEqual(launch("--version"), "0.0.2")
         self.assertEqual(json.loads(pointer.read_text())["active"], "base")
 
     def test_events_during_history(self):
@@ -212,13 +212,13 @@ class Tests(unittest.TestCase):
         event = dict(data=dict(memoryId=row["id"], updatedAt=row["updatedAt"], memory=row))
         wire = b"event: memory.created\ndata: " + json.dumps(event).encode() + b"\n\n"
         frames = list(transport.frames(io.BytesIO(wire * 2)))
-        self.assertEqual(frames, [row, row])
+        self.assertEqual(frames, [('memories', row)] * 2)
         writes = []
         def api(host, route, data):
             writes.append(data)
             return ack(1)
-        for frame in frames:
-            core.apply_event(self.db, PEER, frame, api)
+        for frame in transport.batches(frames):
+            core.apply_events(self.db, PEER, frame, api)
         self.assertEqual(writes, [{"memories": [row]}])
         self.assertEqual(before, self.db.execute("select * from progress").fetchall())
 
@@ -242,8 +242,8 @@ class Tests(unittest.TestCase):
         stop = threading.Event()
         def stream(peer):
             yield b"connected"
-            yield item()
-            yield item()
+            yield {"memories": [item()]}
+            yield {"memories": [item()]}
             stop.set()
         with patch.object(state, "DB", self.path):
             scheduler.watch(PEER, threading.Event(), stop, stream, threading.Event(), lambda *_: ack(1))
@@ -266,3 +266,177 @@ class Tests(unittest.TestCase):
             return page(item())
         self.assertFalse(core.sync(self.db, PEER, START, api, stop=stop)[1])
         self.assertIsNone(self.db.execute("select * from progress").fetchone())
+
+    def test_handover(self):
+        (self.root / "mesh_sync.py").touch()
+        lock = self.root / "mesh_sync.lock"
+        with self.assertRaises(TimeoutError), state.legacy_guard(self.root):
+            self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
+            with self.assertRaises(transport.Failure), state.legacy_guard(self.root):
+                pass
+            raise TimeoutError
+        self.assertFalse(lock.exists())
+        lock.mkdir()
+        (lock / "pid").write_text("12345")
+        with self.assertRaises(transport.Failure), state.legacy_guard(self.root):
+            pass
+        self.assertEqual((lock / "pid").read_text(), "12345")
+
+    def test_handover_overlap(self):
+        with patch.object(state, "discover", return_value={PEER: START}):
+            self.assertEqual(state.migration_sources()[PEER][0], "2024-12-31T23:00:00.000Z")
+        with patch.object(state, "discover", return_value={PEER: None}):
+            with self.assertRaises(transport.Failure):
+                state.migration_sources()
+
+    def test_source_clock(self):
+        value = transport.Reply(page())
+        value.source_start = state.datetime.fromisoformat("2026-05-01T09:10:11Z")
+        core.sync(self.db, PEER, START, lambda *_: value)
+        self.assertEqual(self.db.execute("select since from progress").fetchone()[0],
+                         "2026-05-01T09:09:11.000Z")
+
+    def test_local_index(self):
+        stop = threading.Event()
+        def local(host, route):
+            self.assertEqual(host, transport.LOCAL)
+            self.assertTrue(route.startswith("export?"))
+            return page(item())
+        core.index_local(self.db, [(PEER, START)], stop, local)
+        self.assertIsNone(self.db.execute("select * from progress").fetchone())
+        stats, _ = core.sync(self.db, PEER, START, lambda h,r: page(item(), item(value="different")))
+        self.assertEqual(stats, [2, 0, 0, 1])
+
+    def test_loopback_http(self):
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        import http.client
+        real = http.client.HTTPConnection
+        writes = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, data):
+                payload = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self.reply(page(item(), item("b")))
+
+            def do_POST(self):
+                writes.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.reply(ack(2))
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            def redirect(*args, **kw):
+                return real(*server.server_address, timeout=5)
+            try:
+                with patch.object(http.client, "HTTPConnection", redirect), \
+                        patch.object(transport, "secret", return_value="test-only"):
+                    for n in (2, 0):
+                        stats, _ = core.sync(self.db, transport.LOCAL, START)
+                        self.assertEqual(stats[2], n)
+                self.assertEqual(writes, [("/agentmemory/mesh/receive", {"memories":[item(),item("b")]})])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_package_allowlist(self):
+        archive = self.root / "runtime.zip"
+        checksum = updater.pack(archive)
+        self.assertEqual(checksum, hashlib.sha256(archive.read_bytes()).hexdigest())
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(set(bundle.namelist()), updater.RUNTIME)
+        with self.assertRaises(FileExistsError):
+            updater.pack(archive)
+
+    def test_event_throttle(self):
+        wake, stop = threading.Event(), threading.Event()
+        wake.set()
+        with patch("meshlib.scheduler.time.monotonic", return_value=100), \
+                patch.object(stop, "wait") as wait:
+            scheduler.wait_idle(wake, stop, threading.Event(), 10)
+            wait.assert_called_once_with(50)
+
+    def test_failed_migration_leaves_legacy_intact(self):
+        bridge = self.root / "bridge"
+        bridge.mkdir()
+        (bridge / "mesh_sync.py").touch()
+        legacy = bridge / "mesh_state.json"
+        legacy.write_text('{"old": {"pull": "2026-01-01T12:00:00Z"}}')
+        with patch.object(state, "HOME", self.root), patch.object(state, "ROOT", self.root), \
+                patch.object(state, "CONFIG", self.root / "peers.json"), \
+                patch.object(state, "request", return_value={"peers":[dict(name="old",url=PEER)]}):
+            before = legacy.read_bytes()
+            with state.legacy_guard():
+                state.prepare(state.migration_sources())
+            self.assertEqual(state.jobs()[0][1][0], "2026-01-01T11:00:00.000Z")
+            with self.assertRaises(FileExistsError), state.legacy_guard():
+                state.prepare(state.migration_sources())
+            self.assertEqual(legacy.read_bytes(), before)
+            self.assertFalse((bridge / "mesh_sync.lock").exists())
+
+    def test_mixed_events_and_replay(self):
+        wire = bytearray()
+        for entity in ("memory", "action", "semantic", "procedural"):
+            for r in [item(), item(sec=2), item(sec=2)]:
+                data = {entity: r, "id": r["id"], "memoryId": r["id"], "updatedAt": r["updatedAt"]}
+                wire.extend(f"event: {entity}.updated\ndata: ".encode() + json.dumps({"data":data}).encode() + b"\n\n")
+        writes = []
+        def post(host, route, payload):
+            self.assertEqual((host, route), (transport.LOCAL, "receive"))
+            writes.append(payload)
+            return ack(sum(map(len, payload.values())))
+        for _ in range(2):
+            for batch in transport.batches(transport.frames(io.BytesIO(wire)), interval=1):
+                core.apply_events(self.db, PEER, batch, post)
+        self.assertEqual(writes, [{scope: [item(sec=2)] for scope in adapter.SCOPES[:4]}])
+        self.assertFalse(self.db.execute("select * from progress").fetchall())
+
+    def test_event_version_and_missing_fields(self):
+        wire = b'event: semantic.updated\ndata: {"data":{"id":"bad"}}\n\n'
+        for direct in (True, False):
+            self.assertEqual(list(transport.frames(io.BytesIO(wire), direct)), [b"semantic"])
+
+    def test_bounded_batch_and_disconnect(self):
+        def source():
+            for n in range(146):
+                yield "actions", item(str(n))
+            yield b"memory"
+            yield "semantic", item()
+            raise TimeoutError
+        result = []
+        with self.assertRaises(TimeoutError):
+            for batch in transport.batches(source(), interval=1):
+                result.append(batch)
+        self.assertEqual([len(b["actions"]) for b in result[:3]], [64,64,18])
+        self.assertEqual(result[3:], [b"memory", {"semantic":[item()]}])
+
+    def test_sparse_event_does_not_wait_for_next(self):
+        unblock = threading.Event()
+        def source():
+            yield "actions", item()
+            unblock.wait(3)
+        try:
+            stream = transport.batches(source(), interval=0.01)
+            self.assertEqual(next(stream), {"actions":[item()]})
+        finally:
+            unblock.set()
+            stream.close()
+
+    def test_large_page_fallback(self):
+        calls = []
+        def api(peer, route):
+            args = parse_qs(urlsplit(route).query)
+            self.assertEqual(args["cursor"], ["a+b"])
+            calls.append(int(args["limit"][0]))
+            if len(calls) < 3:
+                raise transport.Failure("response too large")
+            return page()
+        adapter.export(api, PEER, START[0], "a+b")
+        self.assertEqual(calls, [5000,2500,1250])

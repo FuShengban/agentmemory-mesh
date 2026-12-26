@@ -11,6 +11,7 @@ def main():
         commands.add_parser(name)
     commands.add_parser("doctor").add_argument("--remote", action="store_true")
     commands.add_parser("compare").add_argument("--since", required=True)
+    commands.add_parser("pack").add_argument("archive", type=Path)
     for name in ("verify", "upgrade"):
         sub = commands.add_parser(name)
         sub.add_argument("archive", type=Path)
@@ -20,7 +21,8 @@ def main():
     if mode in (None, "check", "doctor"):
         return doctor.check(getattr(args, "remote", False))
     if mode == "prepare":
-        state.prepare(state.discover())
+        with state.legacy_guard():
+            state.prepare(state.migration_sources())
     elif mode in ("once", "run"):
         return daemon.serve(mode == "once")
     elif mode == "stop":
@@ -29,6 +31,8 @@ def main():
         dashboard.show()
     elif mode == "compare":
         return doctor.compare(args.since)
+    elif mode == "pack":
+        print(updater.pack(args.archive))
     elif mode == "verify":
         print(updater.release(args.archive, args.sha256))
     else:
