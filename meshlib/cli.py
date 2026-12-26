@@ -7,7 +7,8 @@ def main():
     parser = argparse.ArgumentParser(prog="mesh")
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="mode")
-    for name in ("journal-run", "journal-status", "check", "prepare", "once", "run", "stop", "status", "rollback"):
+    commands.add_parser("journal-run").add_argument("--start-after")
+    for name in ("journal-status", "check", "prepare", "once", "run", "stop", "status", "rollback"):
         commands.add_parser(name)
     commands.add_parser("doctor").add_argument("--remote", action="store_true")
     commands.add_parser("profile").add_argument("--since", required=True)
@@ -29,7 +30,7 @@ def main():
     if mode in ("journal-run", "journal-status"):
         from . import journal_service
         if mode == "journal-run":
-            return journal_service.run()
+            return journal_service.run(start=args.start_after) if args.start_after else journal_service.run()
         journal_service.show()
         return 0
     if mode == "prepare":

@@ -7,7 +7,7 @@ from .conflict import digest as fingerprint
 from .adapter import portable
 from .transport import Failure, LOCAL
 
-WIRE = 1
+WIRE = 2
 HEX = re.compile("[a-f0-9]{64}")
 BUDGET = MAX_BYTES - 2048
 
@@ -31,9 +31,9 @@ def serve(j, message):
         epoch, head, floor, scanned, _ = j.meta()
         if not scanned:
             raise Failure("source still indexing")
-        check(message["v"] == WIRE)
+        check(message["v"] == WIRE and message.get("start") == j.start)
         op = message["op"]
-        reply = dict(v=WIRE, epoch=epoch, head=head, floor=floor)
+        reply = dict(v=WIRE, start=j.start, epoch=epoch, head=head, floor=floor)
         if op == "head":
             return reply
         check(message["epoch"] == epoch)
@@ -79,7 +79,7 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
     wanted = {}
     with j.lock:
         for key, ts, h in entries:
-            check(valid_key(key) and type(ts) is int and valid_key(h))
+            check(valid_key(key) and type(ts) is int and ts > j.start_ms and valid_key(h))
             if j.held(key, 0):
                 continue
             found = j.db.execute("SELECT ts,hash,scope FROM current_rows WHERE k=?", (key,)).fetchone()
@@ -154,16 +154,16 @@ def repair(j, peer, call, stop=None):
 def pull(j, peer, remote, *, audit=False, stop=None, pages=16):
     """One worker per source. Bound each tick so a large backlog cannot starve checks."""
     check(peer != LOCAL)
-    info = remote({"v": WIRE, "op": "head"})
+    info = remote({"v": WIRE, "op": "head", "start": j.start})
     epoch, target, floor = info["epoch"], info["head"], info["floor"]
-    check(info["v"] == WIRE and re.fullmatch("[0-9a-f]{32}", epoch) and
+    check(info["v"] == WIRE and info.get("start") == j.start and re.fullmatch("[0-9a-f]{32}", epoch) and
           integer(target) and integer(floor) and floor <= target)
     if epoch == j.meta()[0]:
         raise Failure("self or cloned source")
 
     def call(op, **params):
-        reply = remote(dict(v=WIRE, op=op, epoch=epoch, **params))
-        check(reply["v"] == WIRE and reply["epoch"] == epoch and
+        reply = remote(dict(v=WIRE, start=j.start, op=op, epoch=epoch, **params))
+        check(reply["v"] == WIRE and reply.get("start") == j.start and reply["epoch"] == epoch and
               integer(reply["head"]) and reply["head"] >= target)
         return reply
 

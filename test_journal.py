@@ -607,3 +607,37 @@ os._exit(17)
         self.assertEqual(j.ingest({"actions":[row(1,text="changed")]}, "b"), (0,1))
         with self.assertRaises(transport.Failure):
             j.ingest({"actions":[dict(row(2),crystallizedInto="unknown")]})
+
+    def test_start_after_is_durable(self):
+        app = Memory()
+        app.write(data(row(1), row(2,2), row(3,3)))
+        start = row(2,2)["updatedAt"]
+        path = self.root / "fresh"
+        with closing(journal.Journal(path, app, start=start)) as j:
+            self.assertTrue(j.scan_page(True))
+            self.assertEqual(j.meta()[1],1)
+            self.assertEqual(j.ingest(data(row(1))),(0,0))
+            self.assertEqual(j.ingest(data(row(1,4))),(1,0))
+            with self.assertRaises(transport.Failure):
+                j.ingest(data(row(2,2)),"foreign")
+            self.assertEqual(app.posts,0)
+        with self.assertRaises(transport.Failure):
+            journal.Journal(path, app)
+        with closing(journal.Journal(path, app, start="2026-01-01T08:00:02+08:00")) as j:
+            self.assertEqual(j.meta()[1],2)
+            self.assertEqual(j.start,start)
+
+    def test_fresh_peer_boundary(self):
+        app = Memory()
+        with closing(journal.Journal(":memory:", app, start=row(1)["updatedAt"])) as j:
+            j.scan_page(True)
+            self.publish("a",data(row(1),row(2,2)))
+            with self.assertRaises(transport.Failure):
+                replica.pull(j, "a", lambda msg:replica.serve(self.nodes["a"],msg))
+            self.assertIsNone(j.offset("a"))
+            self.assertEqual(app.posts,0)
+            with closing(journal.Journal(":memory:", Memory(), start=j.start)) as other:
+                other.scan_page(True)
+                other.ingest(data(row(1),row(2,2)))
+                self.assertEqual(replica.pull(j,"a",lambda m:replica.serve(other,m))["received"],1)
+                self.assertEqual(len(app.records),1)

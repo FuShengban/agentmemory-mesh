@@ -152,7 +152,7 @@ def scans(store, stop, rescan, ready):
             retry = min(300, retry * 2)
 
 
-def run(*, port=43119, api=transport.request):
+def run(*, port=43119, api=transport.request, start=journal.START):
     token = os.environ.get("MESH_JOURNAL_TOKEN", "")
     peers = json.loads((state.ROOT / "journal-peers.json").read_text("utf-8-sig"))
     if not isinstance(peers, list) or not peers or len(peers) != len(set(peers)):
@@ -164,7 +164,7 @@ def run(*, port=43119, api=transport.request):
     if api(LOCAL, "health").get("version") != "0.9.40":
         raise Failure("unverified local journal storage semantics")
     stop, rescan, ready = Event(), Event(), Event()
-    with state.exclusive(), state.legacy_guard(), closing(journal.Journal(DATABASE, api)) as store:
+    with state.exclusive(), state.legacy_guard(), closing(journal.Journal(DATABASE, api, start=start)) as store:
         with listener(store, token, port=port, ready=ready):
             daemon.STOP.unlink(missing_ok=True)
             daemon.PID.write_text(str(os.getpid()))
@@ -202,6 +202,8 @@ def show():
         print("No journal history")
         return
     with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_window'").fetchone():
+            print("sync after UTC:", db.execute("SELECT start FROM sync_window").fetchone()[0])
         print("head, retained after, scan boundary, full scan UTC:",
               *db.execute("SELECT head,floor,scanned,datetime(complete,'unixepoch') FROM journal_meta").fetchone())
         for row in db.execute("SELECT peer,seq,datetime(audited,'unixepoch') FROM offsets"):

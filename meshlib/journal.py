@@ -26,11 +26,19 @@ def describe(scope, row):
     return conflict.digest([scope, ident]), ts, conflict.digest(adapter.portable(scope, adapter.stored_form(scope, row)))
 
 
-def open_db(path):
+def cutoff(value):
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None or dt.microsecond % 1000 or dt < datetime.fromtimestamp(0, timezone.utc):
+        raise Failure("start-after must be a timezone-aware date with millisecond precision")
+    return stamp(dt)
+
+
+def open_db(path, start):
     db = sqlite3.connect(path, timeout=20, check_same_thread=False)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS sync_window(singleton INTEGER PRIMARY KEY CHECK(singleton=1), start TEXT);
         CREATE TABLE IF NOT EXISTS journal_meta(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT,
             head INTEGER, floor INTEGER, scanned TEXT, complete REAL);
@@ -57,14 +65,22 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS health(
             name TEXT PRIMARY KEY, at REAL, outcome TEXT);
     """)
+    saved = db.execute("SELECT start FROM sync_window").fetchone()
+    previous = db.execute("SELECT 1 FROM journal_meta").fetchone()
+    if (saved and saved[0] != start) or (not saved and previous and start != START):
+        db.close()
+        raise Failure("journal already belongs to another start time")
     with db:
+        db.execute("INSERT OR IGNORE INTO sync_window VALUES(1,?)", (start,))
         db.execute("INSERT OR IGNORE INTO journal_meta VALUES(1,?,0,0,NULL,0)", (uuid.uuid4().hex,))
     return db
 
 
 class Journal:
-    def __init__(self, path, api=request, retain=50000):
-        self.db = open_db(path)
+    def __init__(self, path, api=request, retain=50000, start=START):
+        self.start = cutoff(start)
+        self.start_ms = round(datetime.fromisoformat(self.start).timestamp()*1000)
+        self.db = open_db(path, self.start)
         self.api = api
         self.retain = max(1, retain)
         self.lock = RLock()
@@ -123,6 +139,10 @@ class Journal:
         for scope, rows in page.items():
             for row in rows:
                 key, ts, digest = describe(scope, row)
+                if ts <= self.start_ms:
+                    if origin != LOCAL:
+                        raise Failure("received record outside sync window")
+                    continue
                 if self.held(key, observed if origin == LOCAL else 0):
                     continue
                 prev = accepted.get(key)
@@ -274,8 +294,8 @@ class Journal:
                 if not pos:
                     _, head, _, previous, _ = self.meta()
                     full = full or not previous
-                    since = START if full else previous
-                    bound = stamp(datetime.now(timezone.utc) - timedelta(minutes=5))
+                    since = self.start if full else max(previous, self.start)
+                    bound = max(self.start, stamp(datetime.now(timezone.utc) - timedelta(minutes=5)))
                     pos = (since, None, bound, int(full), head)
                     self.db.execute("INSERT INTO scan_progress VALUES(1,?,?,?,?,?)", pos)
             since, cursor, bound, full, initial = pos
