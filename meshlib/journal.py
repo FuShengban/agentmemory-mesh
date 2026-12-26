@@ -40,6 +40,7 @@ def open_db(path):
             rev INTEGER, origin TEXT);
         CREATE TABLE IF NOT EXISTS offsets(
             peer TEXT PRIMARY KEY, epoch TEXT, seq INTEGER, audited REAL, checked REAL);
+        CREATE TABLE IF NOT EXISTS missing(k TEXT PRIMARY KEY, observed REAL);
         CREATE TABLE IF NOT EXISTS collisions(
             k TEXT, local_hash TEXT, other_hash TEXT, peer TEXT,
             PRIMARY KEY(k,local_hash,other_hash,peer));
@@ -78,6 +79,18 @@ class Journal:
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO health VALUES(?,?,?)", (name, time.time(), outcome))
 
+    def hold(self, scope, ident):
+        """A local disappearance is not permission to restore or propagate a delete."""
+        key = conflict.digest([scope, ident])
+        with self.writer, self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO missing VALUES(?,?)", (key, time.time()))
+            self.db.execute("DELETE FROM current_rows WHERE k=?", (key,))
+            self.roots.pop(key[:2], None)
+
+    def held(self, key, observed):
+        row = self.db.execute("SELECT observed FROM missing WHERE k=?", (key,)).fetchone()
+        return bool(row and row[0] >= observed)
+
     def _put(self, key, scope, ts, digest, row, origin):
         # The event references the current version. Superseded versions remain
         # numbered but carry no payload. A later sequence always covers them.
@@ -93,13 +106,17 @@ class Journal:
             self.db.execute("DELETE FROM changes WHERE seq<=?", (floor,))
         self.db.execute("INSERT OR REPLACE INTO current_rows VALUES(?,?,?,?,?,?,?)",
                         (key, scope, ts, digest, raw, rev, origin))
+        if origin == LOCAL:
+            self.db.execute("DELETE FROM missing WHERE k=?", (key,))
         self.roots.pop(key[:2], None)
 
-    def _select(self, page, origin):
+    def _select(self, page, origin, observed):
         accepted, ties = {}, []
         for scope, rows in page.items():
             for row in rows:
                 key, ts, digest = describe(scope, row)
+                if self.held(key, observed if origin == LOCAL else 0):
+                    continue
                 prev = accepted.get(key)
                 prior = prev[1:3] if prev else self.db.execute(
                     "SELECT ts,hash FROM current_rows WHERE k=?", (key,)).fetchone()
@@ -114,12 +131,12 @@ class Journal:
                 accepted[key] = (scope, ts, digest, row)
         return accepted, ties
 
-    def ingest(self, page, origin=LOCAL, checkpoint=None):
+    def ingest(self, page, origin=LOCAL, checkpoint=None, observed=None):
         # Source scans and SSE are observations. Only inbound remote rows POST.
         # Do not hold the SQLite transaction or block HTTP readers during the POST.
         with self.writer:
             with self.lock:
-                changes, ties = self._select(page, origin)
+                changes, ties = self._select(page, origin, time.time() if observed is None else observed)
             if origin != LOCAL and changes:
                 payload = {}
                 for scope, _, _, row in changes.values():
@@ -199,6 +216,7 @@ class Journal:
                     pos = (since, None, bound, int(full), head)
                     self.db.execute("INSERT INTO scan_progress VALUES(1,?,?,?,?,?)", pos)
             since, cursor, bound, full, initial = pos
+            observed = time.time()
             page, nxt = adapter.export(self.api, LOCAL, since, cursor)
             with self.writer:
                 if nxt:
@@ -209,7 +227,7 @@ class Journal:
                                 self.db.execute("DELETE FROM scan_progress")
                                 self.db.execute("DELETE FROM scan_cursors")
                             raise Failure("local scan cursor loop; window reset")
-                self.ingest(page)
+                self.ingest(page, observed=observed)
                 with self.lock, self.db:
                     if full:
                         self.db.executemany("INSERT OR IGNORE INTO scanned_keys VALUES(?)",
@@ -221,8 +239,10 @@ class Journal:
                     if full:
                         # A vanished local record is no longer advertised. Never
                         # turn absence in a non-snapshot scan into a remote DELETE.
-                        self.db.execute("DELETE FROM current_rows WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)",
-                                        (initial,))
+                        self.db.execute("""INSERT OR REPLACE INTO missing SELECT k,? FROM current_rows
+                                        WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)""",
+                                        (time.time(), initial))
+                        self.db.execute("DELETE FROM current_rows WHERE k IN (SELECT k FROM missing)")
                         self.roots.clear()
                         self.db.execute("DELETE FROM scanned_keys")
                         self.db.execute("UPDATE journal_meta SET complete=?", (time.time(),))

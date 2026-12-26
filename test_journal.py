@@ -187,13 +187,17 @@ class Suite(unittest.TestCase):
         self.assertTrue(self.pull()["reset"])
         self.assertEqual(len(self.apps["b"].records), 9)
 
-    def test_missing_local_after_confirm(self):
+    def test_missing_local_held_after_confirm(self):
         self.publish("a", data(row(1)))
         self.pull()
         self.apps["b"].records.clear()
         self.nodes["b"].scan_page(True)
-        self.assertEqual(self.pull()["received"], 1)
-        self.assertEqual(self.apps["a"].records, self.apps["b"].records)
+        self.assertEqual(self.pull()["received"], 0)
+        self.assertFalse(self.apps["b"].records)
+        self.publish("a", data(row(1,2)))
+        self.assertEqual(self.pull()["received"], 0)
+        self.publish("b", data(row(1,3)))
+        self.assertFalse(self.nodes["b"].db.execute("SELECT * FROM missing").fetchall())
 
     def test_sse_gap_and_historical_late_write(self):
         self.pull()
@@ -456,3 +460,22 @@ os._exit(17)
         self.assertEqual(calls, ["head"]*100)
         self.assertEqual([self.apps[n].exports for n in "ab"], [1,1])
         self.assertEqual(self.apps["b"].posts, 0)
+
+    def test_delete_event_racing_scan(self):
+        import io
+        j = self.nodes["b"]
+        self.publish("a", data(row(1)))
+        self.pull()
+        wire = b'event: memory.deleted\ndata: {"data":{"memoryId":"1"}}\n\n'
+        frame, = transport.batches(transport.frames(io.BytesIO(wire)))
+        def stale(*args):
+            j.hold(frame.scope, frame.ident)
+            return dict({s:[] for s in adapter.SCOPES}, memories=[row(1)])
+        j.api = stale
+        j.scan_page(True)
+        self.assertEqual(j.manifest(), {})
+        j.close()
+        self.apps["b"].records.clear()
+        j = self.add("b")
+        self.assertEqual(self.pull(audit=True)["received"], 0)
+        self.assertEqual(j.manifest(), {})

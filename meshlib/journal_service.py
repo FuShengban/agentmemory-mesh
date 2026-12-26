@@ -111,6 +111,8 @@ def watch(store, stop, rescan, stream):
                         if stop.is_set():
                             return
                         store.ingest(frame)
+                elif isinstance(frame, transport.Removed):
+                    store.hold(frame.scope, frame.ident)
                 elif frame == b"connected":
                     store.status("events", "connected")
                 else:
@@ -204,4 +206,5 @@ def show():
             print("peer, confirmed, last reconciliation UTC:", *row)
         for row in db.execute("SELECT name,datetime(at,'unixepoch'),outcome FROM health"):
             print(*row)
+        print("held after disappearance:", db.execute("SELECT count(*) FROM missing").fetchone()[0])
         print("recorded conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])

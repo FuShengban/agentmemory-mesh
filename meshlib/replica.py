@@ -79,6 +79,8 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
     with j.lock:
         for key, ts, h in entries:
             check(valid_key(key) and type(ts) is int and valid_key(h))
+            if j.held(key, 0):
+                continue
             found = j.db.execute("SELECT ts,hash,scope FROM current_rows WHERE k=?", (key,)).fetchone()
             if not found or (h != found[1] and (ts >= found[0] or found[2] == "relations")):
                 wanted[key] = (ts, h)

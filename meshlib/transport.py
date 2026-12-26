@@ -1,4 +1,5 @@
 """Only local HTTP or direct tailnet HTTPS. No redirects, proxies or public DNS fallback."""
+from dataclasses import dataclass
 import http.client
 import ipaddress
 import json
@@ -100,6 +101,12 @@ SCOPES = {b"memory": "memories", b"action": "actions",
           b"semantic": "semantic", b"procedural": "procedural"}
 
 
+@dataclass(frozen=True)
+class Removed:
+    scope: str
+    ident: str
+
+
 def frames(stream, direct=True):
     """Read complete 0.9.40 rows only. Other supported changes request a scan."""
     kind = b""
@@ -113,6 +120,12 @@ def frames(stream, direct=True):
             kind = b""
             if entity not in SCOPES:
                 continue
+            if direct and op == b"deleted":
+                key = "memoryId" if entity == b"memory" else "id"
+                ident = json.loads(line[5:])["data"].get(key)
+                if isinstance(ident, str) and ident:
+                    yield Removed(SCOPES[entity], ident)
+                    continue
             if direct and op in (b"created", b"updated"):
                 data = json.loads(line[5:])["data"]
                 row = data.get(entity.decode())
@@ -177,7 +190,7 @@ def batches(source, interval=0.075, limit=64):
                 return
             if isinstance(item, Exception):
                 raise item
-            if isinstance(item, bytes):
+            if isinstance(item, (bytes, Removed)):
                 yield item
     finally:
         closed.set()

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from threading import Event, Thread
 
 from . import core, state
-from .transport import Failure, events, request
+from .transport import Failure, Removed, events, request
 
 
 def reason(exc):
@@ -34,7 +34,7 @@ def watch(peer, wake, stop, stream, connected, api):
                     elif isinstance(frame, dict):
                         accepted = core.apply_events(db, peer, frame, api, stop)
                         stream_status(db, peer, "event", sum(map(len, frame.values())), accepted)
-                    elif frame in {b"memory", b"action", b"semantic", b"procedural"}:
+                    elif isinstance(frame, Removed) or frame in {b"memory", b"action", b"semantic", b"procedural"}:
                         wake.set()
                 if not stop.is_set():
                     if connected.is_set():
