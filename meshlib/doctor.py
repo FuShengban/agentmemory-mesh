@@ -73,3 +73,135 @@ def compare(since):
         print(peer, f"remote_only={missing} local_only={extra} different={changed}")
         mismatch |= bool(missing or extra or changed)
     return int(mismatch)
+
+def audit(peers, since, api=request, limit=20, rehearse=False):
+    """One read per node per page. Compare all directions without storing payloads."""
+    import time
+    from itertools import combinations
+
+    state.baseline({"pull": since})
+    nodes = [LOCAL, *peers]
+    if len(nodes) < 2 or len(set(nodes)) != len(nodes):
+        raise state.Failure("missing or duplicate peers")
+
+    def inspect(node):
+        started = time.monotonic()
+        inventory = {}
+        pages = []
+        size = 0
+        seen = set()
+        cursor = None
+        for _ in range(limit):
+            page, cursor = adapter.export(api, node, since, cursor)
+            if rehearse:
+                import json
+                size += len(json.dumps(page))
+                if size > 16_000_000:
+                    raise state.Failure("rehearsal exceeds memory budget")
+                pages.append(dict(page, nextCursor=cursor))
+            for scope, records in page.items():
+                for item in records:
+                    key, ts = adapter.identity(scope, item)
+                    ident = conflict.digest([scope, key])
+                    value = (ts, conflict.digest(item))
+                    if ident in inventory and inventory[ident] != value:
+                        raise state.Failure("unstable snapshot")
+                    inventory[ident] = value
+            if not cursor:
+                return inventory, round(time.monotonic() - started, 2), pages
+            if cursor in seen:
+                raise state.Failure("cursor loop")
+            seen.add(cursor)
+        raise state.Failure("scan limit reached, narrow window")
+
+    snapshots, samples = {}, {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = {node: pool.submit(inspect, node) for node in nodes}
+        for node, task in tasks.items():
+            try:
+                snapshots[node], elapsed, samples[node] = task.result()
+                print(node, "records", len(snapshots[node]), "seconds", elapsed)
+            except Exception as exc:
+                print(node, reason(exc))
+    if len(snapshots) != len(nodes):
+        return 2
+    if rehearse:
+        simulate(samples, since)
+        if snapshots[LOCAL]:
+            print("empty-target drill")
+            simulate({**samples, LOCAL: [dict.fromkeys(adapter.SCOPES, [])]}, since)
+    mismatch = False
+    for a, b in combinations(nodes, 2):
+        x, y = snapshots[a], snapshots[b]
+        left, right = len(x.keys() - y.keys()), len(y.keys() - x.keys())
+        changed = [k for k in x.keys() & y.keys() if x[k] != y[k]]
+        ties = sum(x[k][0] == y[k][0] for k in changed)
+        print("local" if a == LOCAL else a, b, "only-left", left, "only-right", right,
+              "newer-version", len(changed)-ties, "same-time-conflict", ties)
+        mismatch |= bool(left or right or changed)
+    return int(mismatch)
+
+
+def simulate(samples, since):
+    """Run real merge/checkpoint logic offline. Network access is impossible via replay."""
+    from . import core
+    totals = []
+    with closing(state.connect(":memory:")) as db:
+        for cycle in range(3):
+            sent = conflicts = 0
+            for node, pages in samples.items():
+                if (cycle == 0) != (node == LOCAL):
+                    continue
+                replay = iter(pages)
+
+                def offline(host, route, payload=None):
+                    if host == LOCAL and route == "receive":
+                        return {"success": True, "accepted": sum(map(len, payload.values()))}
+                    if host == node and route.startswith("export?"):
+                        return next(replay)
+                    raise state.Failure("unexpected simulation route")
+
+                stats, _ = core.sync(db, node, (since, None, None), offline)
+                sent += stats[1]
+                conflicts += stats[3]
+            totals.append((sent, conflicts))
+        print("simulation: local", totals[0][0], "would send", totals[1][0],
+              "conflicts", totals[1][1], "replay sends", totals[2][0])
+        if totals[2][0]:
+            raise state.Failure("non-idempotent replay")
+    return totals
+
+
+def profile(since):
+    """Profile one read-only local page, without printing or saving its contents."""
+    import json
+    from time import perf_counter
+    from .transport import response
+
+    state.baseline({"pull": since})
+    with closing(state.connect(":memory:")) as db:
+        def timed(peer, route):
+            start = perf_counter()
+            with response(peer, "mesh/" + route) as result:
+                headers = perf_counter()
+                raw = result.read(16_777_217)
+                body = perf_counter()
+            if len(raw) > 16_777_216:
+                print("oversized page, reducing limit")
+                raise state.Failure("response too large")
+            data = json.loads(raw)
+            decoded = perf_counter()
+            print(f"bytes={len(raw)} headers_ms={(headers-start)*1000:.2f} "
+                  f"body_ms={(body-headers)*1000:.2f} json_ms={(decoded-body)*1000:.2f}")
+            return data
+
+        page, more = adapter.export(timed, LOCAL, since, None)
+        start = perf_counter()
+        batch, versions, conflicts = conflict.select(db, LOCAL, page)
+        with db:
+            conflict.record(db, versions, conflicts)
+        indexed = perf_counter()
+        conflict.select(db, LOCAL, page)
+        repeated = perf_counter()
+        print(f"rows={sum(map(len, page.values()))} more={bool(more)} "
+              f"index_ms={(indexed-start)*1000:.2f} dedup_ms={(repeated-indexed)*1000:.2f}")

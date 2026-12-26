@@ -307,6 +307,24 @@ class Tests(unittest.TestCase):
         stats, _ = core.sync(self.db, PEER, START, lambda h,r: page(item(), item(value="different")))
         self.assertEqual(stats, [2, 0, 0, 1])
 
+    def test_replay_missing_and_conflicting(self):
+        samples = {transport.LOCAL: [page(item())],
+                   PEER: [page(item(value="tie"), item("b"))],
+                   "third": [page(item("b"))]}
+        with patch("sys.stdout", io.StringIO()):
+            self.assertEqual(doctor.simulate(samples, START[0]), [(1,0), (1,1), (0,1)])
+
+    def test_audit_read_only(self):
+        calls = []
+        def api(host, route):
+            calls.append(host)
+            self.assertTrue(route.startswith("export?"))
+            return page(item()) if host != PEER else page()
+        with patch("sys.stdout", io.StringIO()):
+            self.assertEqual(doctor.audit([PEER,"b","c"], START[0], api, rehearse=True), 1)
+            self.assertCountEqual(calls, [PEER, "b","c",transport.LOCAL])
+            self.assertEqual(doctor.audit([PEER], START[0], lambda *_: page(cursor="x"), limit=1), 2)
+
     def test_loopback_http(self):
         from http.server import HTTPServer, BaseHTTPRequestHandler
         import http.client
@@ -440,3 +458,14 @@ class Tests(unittest.TestCase):
             return page()
         adapter.export(api, PEER, START[0], "a+b")
         self.assertEqual(calls, [5000,2500,1250])
+
+    def test_profile_is_local_and_redacted(self):
+        data = json.dumps(page(item(value="private-example"))).encode()
+        with patch.object(transport, "response", return_value=io.BytesIO(data)) as call, \
+                patch("sys.stdout", io.StringIO()) as out:
+            doctor.profile(START[0])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0], transport.LOCAL)
+        self.assertTrue(call.call_args.args[1].startswith("mesh/export?"))
+        self.assertIn("rows=1", out.getvalue())
+        self.assertNotIn("private-example", out.getvalue())
