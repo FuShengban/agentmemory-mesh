@@ -21,3 +21,5 @@
 !journal_task.py
 !journal-task.ps1
 !test_task.py
+!restore_check.py
+!test_restore_check.py
