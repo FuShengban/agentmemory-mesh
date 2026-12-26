@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs,urlsplit
 
-from meshlib import adapter,journal,lifecycle,replica,transport
+from unittest.mock import patch
+from meshlib import adapter,journal,journal_service,lifecycle,replica
+import upgrade_history as upgrade
 from meshlib.transport import Failure,LOCAL
 
 
@@ -192,3 +194,101 @@ class Suite(unittest.TestCase):
         b.api.les["les_1"]=lesson(1,3)
         self.assertEqual(self.pull(b,a)["conflicts"],1)
         self.assertFalse(b.api.writes)
+
+    def test_rolling_upgrade_gate(self):
+        j=self.node([memory()])
+        peers=["a","b","c"]
+        def query(peer,msg):
+            if peer=="c" and msg["v"]==replica.WIRE:
+                raise Failure("v4 only")
+            return dict(msg,epoch=peer,history=4)
+        self.assertTrue(journal_service.upgrade_possible(j,peers,query))
+        self.assertFalse(journal_service.upgrade_possible(j,peers,lambda p,m:dict(m,epoch=p)))
+        def head(peer):
+            return dict(epoch=peer,v=4,start=journal.START,head=1)
+        self.assertFalse(journal_service.all_ready(j,peers[:2],head))
+        self.assertFalse(journal_service.all_ready(j,peers,lambda p:head("same")))
+        self.assertTrue(journal_service.all_ready(j,peers,head))
+        self.assertTrue(journal_service.all_ready(j,peers,lambda p:self.fail("offline restart blocked")))
+
+    def test_initial_history_repair_in_large_buckets(self):
+        rows=[lesson(i) for i in range(420)]
+        a,b=self.node(les=rows),self.node()
+        with patch.object(replica,"HISTORY_INDEX_PAGE",2):
+            self.assertEqual(self.pull(b,a)["received"],420)
+        self.assertEqual(self.pull(b,a,True)["received"],0)
+        self.assertEqual(a.manifest(),b.manifest())
+
+    def test_upgrade_readonly_and_old_index_intact(self):
+        for route,body in [("forget",{}),("lessons/delete",{}),("import",{}),("receive",{})]:
+            with self.assertRaises(Failure):
+                upgrade.readonly(LOCAL,route,body)
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        old_path=root/"journal.sqlite"
+        old=journal.Journal(old_path,Native(),start=at(3))
+        old.hold("memories","mem_10")
+        old.close()
+        before=old_path.read_bytes()
+        candidate=self.node([memory()],[lesson()],path=root/"history.sqlite")
+        upgrade.migrate(candidate,old_path)
+        self.assertEqual(old_path.read_bytes(),before)
+        self.assertEqual(candidate.meta()[1],2)
+        self.assertEqual(candidate.db.execute("SELECT count(*) FROM missing").fetchone()[0],1)
+
+    def test_rollback_on_failed_start(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        new=root/"history.sqlite"
+        j=self.node([memory()],path=new)
+        with j.db:
+            j.db.execute("INSERT INTO history_flags VALUES('prepared','1')")
+        with patch.multiple(upgrade,NEW=new,ROOT=root,ACTIVE=root/"active",PENDING=root/"pending"), \
+                patch.object(upgrade,"restart") as restart, patch.object(upgrade,"stop"), \
+                patch.object(upgrade,"report"), patch.object(upgrade,"wait_for",side_effect=Failure("boot")):
+            with self.assertRaises(Failure):
+                upgrade.switch()
+            self.assertEqual(restart.call_count,2)
+            self.assertFalse((root/"pending").exists())
+
+    def test_partial_or_repeated_page_rejected(self):
+        def broken(host,route):
+            return dict(version="0.9.40",lessons=[lesson()],collectionPagination=dict(
+                offset=0,totals=dict(lessons=2),hasMore=False))
+        with self.assertRaises(Failure):
+            lifecycle.lessons(broken,True)
+
+    def test_guard_old_explicit_forget(self):
+        a,b=self.node(),self.node([memory()])
+        a.api.events=[dict(operation="forget",functionId="mem::forget",targetIds=["mem_1"],
+                           details=dict(memoriesDeleted=1,failed=0),timestamp=at(2))]
+        lifecycle.guard_history(a)
+        self.pull(a,b)
+        self.assertFalse(a.api.writes)
+
+    def test_no_delete_on_spurious_notification(self):
+        a=self.node([memory()])
+        with patch("meshlib.journal.time.time",return_value=100):
+            a.hold("memories","mem_1")
+        a.api.events=[dict(operation="forget",functionId="mem::forget",targetIds=["mem_1"],
+                           details=dict(memoriesDeleted=1,failed=0),timestamp=at(2))]
+        lifecycle.confirm(a)
+        a.scan_page(True)
+        self.assertTrue(a.api.mem)
+        self.assertEqual(a.db.execute("SELECT scope FROM current_rows").fetchone()[0],"memories")
+
+    def test_tombstone_survives_reopen_and_does_not_remove_new_edit(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path=Path(tmp.name)/"index.sqlite"
+        j=self.node([memory()],path=path)
+        j.api.mem.clear()
+        j.ingest({"tombstones":[lifecycle.marker("memories",memory(),at(2))]})
+        j.close()
+        n=self.node(path=path)
+        self.pull(n,self.node([memory()]))
+        self.assertFalse(n.api.writes)
+        self.pull(n,self.node([memory(1,3)]))
+        self.assertEqual(n.db.execute("SELECT count(*) FROM review").fetchone()[0],1)

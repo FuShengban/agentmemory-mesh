@@ -41,7 +41,18 @@ def main():
         token = validate(args.start_after, staging=args.staged and args.check)
         if args.check:
             return 0
-        return journal_service.run(start=args.start_after, token=token)
+        active=state.ROOT/"history.active"
+        pending=state.ROOT/"history.pending"
+        if pending.exists() and not active.exists():
+            from threading import Event
+            promote=Event()
+            result=journal_service.run(start=args.start_after, token=token,promote=promote)
+            if not promote.is_set() or not pending.exists():
+                return result
+            from upgrade_history import finalize
+            finalize()
+        options = {"history":True} if active.is_file() else {}
+        return journal_service.run(start=args.start_after, token=token, **options)
     except Exception as exc:
         if not args.check and state.ROOT.is_dir():
             # Single bounded failure report, no exception message or private fields.

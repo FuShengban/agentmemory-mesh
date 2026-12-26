@@ -9,6 +9,7 @@ from .transport import Failure, LOCAL
 
 WIRE = 3
 HISTORY_WIRE = 4
+HISTORY_INDEX_PAGE = 1024
 
 
 def protocol(j):
@@ -42,6 +43,8 @@ def serve(j, message):
         op = message["op"]
         reply = dict(v=protocol(j), start=j.start, epoch=epoch, head=head, floor=floor)
         if op == "head":
+            if j.history or getattr(j,"offers_history",False):
+                reply["history"] = HISTORY_WIRE
             return reply
         check(message["epoch"] == epoch)
         if op == "acceptance":
@@ -73,8 +76,11 @@ def serve(j, message):
             result = {}
             for prefix in buckets:
                 check(re.fullmatch("[a-f0-9]{2}", prefix))
-                result[prefix] = j.items(prefix, after)
+                result[prefix] = j.items(prefix, after,HISTORY_INDEX_PAGE if j.history else PAGE)
             reply["index"] = result
+            if j.history:
+                live=j.manifest()
+                reply["roots"]={b:live.get(b) for b in buckets}
         elif op == "rows":
             keys = message["keys"]
             check(isinstance(keys, list) and 0 < len(keys) <= PAGE and all(map(valid_key, keys)))
@@ -148,6 +154,7 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
 
 
 def repair(j, peer, call, stop=None):
+    page_size=HISTORY_INDEX_PAGE if j.history else PAGE
     roots = call("manifest")["roots"]
     local = j.manifest()
     check(isinstance(roots, dict) and len(roots) <= 256)
@@ -161,24 +168,28 @@ def repair(j, peer, call, stop=None):
         if stop and stop.is_set():
             raise Failure("stopped")
         buckets = missing[start:start+32]
-        indexes = call("index", buckets=buckets, after="")["index"]
+        reply = call("index", buckets=buckets, after="")
+        indexes = reply["index"]
         check(isinstance(indexes, dict) and set(indexes) == set(buckets))
         group = []
         for bucket in buckets:
             index = indexes[bucket]
             observed, after = [], ""
             while True:
-                check(isinstance(index, list) and len(index) <= PAGE)
+                check(isinstance(index, list) and len(index) <= page_size)
                 for key, ts, h in index:
                     check(valid_key(key) and key.startswith(bucket) and key > after)
                     after = key
                     observed.append([key, ts, h])
-                if len(index) < PAGE:
+                if len(index) < page_size:
                     break
                 if stop and stop.is_set():
                     raise Failure("stopped")
                 index = call("index", buckets=[bucket], after=after)["index"][bucket]
-            check(fingerprint(observed) == roots[bucket])
+            # V4 provides the bucket digest under the same read lock as the
+            # first page. Concurrent changes still follow the sampled head.
+            expected=reply["roots"][bucket] if j.history else roots[bucket]
+            check((fingerprint(observed) if observed else None) == expected)
             group.extend(observed)
         n, c = apply_diff(j, peer, call, group, stop=stop)
         sent += n

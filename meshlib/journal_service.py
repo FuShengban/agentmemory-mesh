@@ -1,5 +1,6 @@
 """Opt-in journal service. Never expose the loopback listener without private TLS."""
 import hmac
+import http.client
 import json
 import os
 import sqlite3
@@ -8,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread, Event
 import time
 
-from . import daemon, journal, replica, scheduler, state, transport
+from . import daemon, journal, replica, scheduler, state, transport, lifecycle
 from .transport import Failure, LOCAL
 
 PATH = "/mesh-v1"
@@ -144,6 +145,8 @@ def scans(store, stop, rescan, ready):
                 stop.wait(0.1)
             if stop.is_set():
                 return
+            if store.history:
+                lifecycle.maintenance(store)
             ready.set()
             store.status("scan", "ok")
             retry = 15
@@ -158,7 +161,71 @@ def scans(store, stop, rescan, ready):
             retry = min(300, retry * 2)
 
 
-def run(*, port=43119, api=transport.request, start=journal.START, token=None):
+def all_ready(store,peers,head):
+    with store.lock:
+        if store.db.execute("SELECT 1 FROM history_flags WHERE name='enabled'").fetchone():
+            return True
+    epochs={store.meta()[0]}
+    for peer in peers:
+        reply=head(peer)
+        if (reply.get("start")!=journal.START or reply.get("v")!=replica.HISTORY_WIRE or
+                not reply.get("epoch") or not reply.get("head")):
+            return False
+        epochs.add(reply["epoch"])
+    if len(epochs)!=4 or len(peers)!=3:
+        return False
+    with store.lock,store.db:
+        store.db.execute("INSERT OR REPLACE INTO history_flags VALUES('enabled',?)",(str(time.time()),))
+    return True
+
+
+def rendezvous(store,peers,token,stop):
+    def head(peer):
+        with closing(transport.Tailnet(transport.endpoint(peer),port=PRIVATE_PORT,timeout=10)) as conn:
+            return rpc(conn,token,dict(v=replica.HISTORY_WIRE,start=journal.START,op="head"))
+    while not stop.is_set():
+        try:
+            if all_ready(store,peers,head):
+                store.status("history","enabled")
+                return True
+        except (Failure,OSError,http.client.HTTPException):
+            pass
+        store.status("history","waiting for compatible peers")
+        stop.wait(15)
+    return False
+
+
+def upgrade_possible(store,peers,query):
+    epochs={store.meta()[0]}
+    for peer in peers:
+        for wire,start in ((replica.WIRE,store.start),(replica.HISTORY_WIRE,journal.START)):
+            try:
+                reply=query(peer,dict(v=wire,start=start,op="head"))
+            except (OSError,http.client.HTTPException,Failure):
+                continue
+            if (reply.get("history")!=replica.HISTORY_WIRE or reply.get("v")!=wire or
+                    reply.get("start")!=start or not reply.get("epoch")):
+                return False
+            epochs.add(reply["epoch"])
+            break
+        else:
+            return False
+    return len(peers)==3 and len(epochs)==4
+
+
+def await_upgrade(store,peers,token,stop,promote):
+    def query(peer,msg):
+        with closing(transport.Tailnet(transport.endpoint(peer),port=PRIVATE_PORT,timeout=10)) as conn:
+            return rpc(conn,token,msg)
+    while not stop.wait(20):
+        if upgrade_possible(store,peers,query) and not stop.is_set() and not daemon.STOP.exists():
+            promote.set()
+            stop.set()
+            return
+        store.status("history","v3 active, waiting for all upgrades")
+
+
+def run(*, port=43119, api=transport.request, start=journal.START, token=None, history=False, promote=None):
     if token is None:
         token = os.environ.get("MESH_JOURNAL_TOKEN", "")
     peers = json.loads((state.ROOT / "journal-peers.json").read_text("utf-8-sig"))
@@ -171,8 +238,17 @@ def run(*, port=43119, api=transport.request, start=journal.START, token=None):
     if api(LOCAL, "health").get("version") != "0.9.40":
         raise Failure("unverified local journal storage semantics")
     stop, rescan, ready = Event(), Event(), Event()
+    database = DATABASE
+    if history:
+        database=state.ROOT/"history.sqlite"
+        start=journal.START
+        if not database.is_file() or len(peers)!=3:
+            raise Failure("incomplete history installation")
     with state.exclusive(), state.legacy_guard(), closing(
-            journal.Journal(DATABASE, api, start=start, scan_crystals=True)) as store:
+            journal.Journal(database, api, start=start, scan_crystals=True,history=history)) as store:
+        if history and not store.db.execute("SELECT 1 FROM history_flags WHERE name='prepared'").fetchone():
+            raise Failure("history preflight required")
+        store.offers_history = promote is not None
         with listener(store, token, port=port, ready=ready):
             daemon.STOP.unlink(missing_ok=True)
             daemon.PID.write_text(str(os.getpid()))
@@ -187,11 +263,19 @@ def run(*, port=43119, api=transport.request, start=journal.START, token=None):
                         return 0
                     if not workers[0].is_alive():
                         raise Failure("scanner stopped")
+                if history and not rendezvous(store,peers,token,stop):
+                    return 0
+                if promote is not None:
+                    worker=Thread(target=await_upgrade,args=(store,peers,token,stop,promote))
+                    worker.start()
+                    workers.append(worker)
                 for peer in peers:
                     worker = Thread(target=follow, args=(store, peer, token, stop))
                     worker.start()
                     workers.append(worker)
                 while not stop.wait(1):
+                    if promote is not None and promote.is_set():
+                        break
                     if not all(worker.is_alive() for worker in [watcher, *workers]):
                         raise Failure("journal worker stopped")
             finally:
@@ -206,10 +290,16 @@ def run(*, port=43119, api=transport.request, start=journal.START, token=None):
 
 
 def show():
-    if not DATABASE.exists():
+    history=(state.ROOT/"history.active").is_file()
+    database=state.ROOT/"history.sqlite" if history else DATABASE
+    if not database.exists():
         print("No journal history")
         return
-    with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        if history:
+            print("history scopes:",dict(db.execute("SELECT scope,count(*) FROM current_rows GROUP BY scope")))
+            print("review:",dict(db.execute("SELECT reason,count(*) FROM review GROUP BY reason")))
+            print("retained undo records:",db.execute("SELECT count(*) FROM trash").fetchone()[0])
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='sync_window'").fetchone():
             print("sync after UTC:", db.execute("SELECT start FROM sync_window").fetchone()[0])
         print("head, retained after, scan boundary, full scan UTC:",
