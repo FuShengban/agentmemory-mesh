@@ -120,6 +120,8 @@ def watch(store, stop, rescan, stream):
                         store.ingest(frame)
                 elif isinstance(frame, transport.Removed):
                     store.hold(frame.scope, frame.ident)
+                    if store.history:
+                        rescan.set()
                 elif frame == b"connected":
                     store.status("events", "connected")
                 else:

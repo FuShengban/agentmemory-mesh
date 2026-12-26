@@ -78,8 +78,10 @@ def build():
             report("indexing",head=j.meta()[1])
             if done:
                 break
-        report("checking-deletions")
-        lifecycle.guard_history(j)
+        prepared=j.db.execute("SELECT value FROM history_flags WHERE name='prepared'").fetchone()
+        if not prepared or not 0<=time.time()-float(prepared[0])<1800:
+            report("checking-deletions")
+            lifecycle.guard_history(j)
         migrate(j,OLD)
         counts=dict(j.db.execute("SELECT scope,count(*) FROM current_rows GROUP BY scope"))
         require(counts.get("memories") and counts.get("lessons"),"empty core collections")
@@ -140,8 +142,8 @@ def online():
 def switch():
     with closing(sqlite3.connect(NEW.as_uri()+"?mode=ro",uri=True)) as db:
         require(db.execute("SELECT 1 FROM history_flags WHERE name='prepared'").fetchone(),"not prepared")
-    stop()
     try:
+        stop()
         PENDING.touch(exist_ok=False)
         restart()
         wait_for(online,900)
@@ -159,13 +161,33 @@ def switch():
     report("history-online" if ACTIVE.exists() else "v3-online-waiting-for-peers")
 
 
+def status():
+    path=ROOT/"history-progress.json"
+    data=json.loads(path.read_text()) if path.is_file() else dict(stage="not started")
+    data["mode"]="history" if ACTIVE.exists() else "window"
+    data["pending"]=PENDING.exists() and not ACTIVE.exists()
+    if NEW.is_file():
+        with closing(sqlite3.connect(NEW.as_uri()+"?mode=ro",uri=True)) as db:
+            data["counts"]=dict(db.execute("SELECT scope,count(*) FROM current_rows GROUP BY scope"))
+            data["reviews"]=dict(db.execute("SELECT reason,count(*) FROM review GROUP BY reason"))
+            data["conflicts"]=db.execute("SELECT count(DISTINCT k) FROM variants").fetchone()[0]
+            data["missing"]=db.execute("SELECT count(*) FROM missing").fetchone()[0]
+            data["enabled"]=bool(ACTIVE.exists() and db.execute(
+                "SELECT 1 FROM history_flags WHERE name='enabled'").fetchone())
+            if data["enabled"]:
+                data["stage"]="v4-enabled"
+                data["peers"]=list(db.execute(
+                    "SELECT round(?-at),outcome FROM health WHERE name LIKE 'https://%'",(time.time(),)))
+    return data
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("mode",choices=("prepare","upgrade","status","rollback"))
     mode=parser.parse_args().mode
     require(ROOT.name=="live" and OLD.exists(),"expected active handover installation")
     if mode=="status":
-        print((ROOT/"history-progress.json").read_text())
+        print(json.dumps(status()))
         return
     require(transport.request(transport.LOCAL,"health").get("version")=="0.9.40","unsupported upstream")
     with closing(sqlite3.connect(ROOT/"history-upgrade.lock",timeout=0)) as lock:
@@ -176,6 +198,9 @@ def main():
                     and "--staged" in action,"wrong task installation")
         if mode=="rollback":
             require(ACTIVE.exists() or PENDING.exists(),"not on history")
+            with closing(sqlite3.connect(NEW.as_uri()+"?mode=ro",uri=True)) as db:
+                require(not db.execute("SELECT 1 FROM history_flags WHERE name='enabled'").fetchone(),
+                        "v4 writes enabled; coordinated recovery required")
             stop()
             ACTIVE.unlink(missing_ok=True)
             PENDING.unlink(missing_ok=True)

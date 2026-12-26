@@ -3,10 +3,16 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import http.client
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from urllib.parse import parse_qs,urlsplit
 
 from unittest.mock import patch
-from meshlib import adapter,journal,journal_service,lifecycle,replica
+from meshlib import adapter,daemon,journal,journal_service,lifecycle,replica,state,transport
 import upgrade_history as upgrade
 from meshlib.transport import Failure,LOCAL
 
@@ -34,6 +40,8 @@ class Native:
 
     def __call__(self,host,route,body=None):
         assert host==LOCAL
+        if route=="health":
+            return {"version":"0.9.40"}
         query=parse_qs(urlsplit(route).query)
         if route.startswith("export?collections="):
             size=int(query["collectionLimit"][0])
@@ -166,6 +174,53 @@ class Suite(unittest.TestCase):
         self.assertEqual(b.manifest(),a.manifest())
         self.assertEqual(b.api.writes,["forget"])
 
+    def test_expiry_keeps_marker_and_purges_body(self):
+        a,b=self.node([memory()]),self.node([memory()])
+        a.api.mem.clear()
+        a.ingest({"tombstones":[lifecycle.marker("memories",memory(),at(2))]})
+        self.pull(b,a)
+        with b.db:
+            b.db.execute("UPDATE trash SET at=0")
+        lifecycle.maintenance(b)
+        self.assertEqual(b.db.execute("SELECT count(*) FROM trash").fetchone()[0],0)
+        self.assertEqual(b.db.execute("SELECT scope FROM current_rows").fetchone()[0],"tombstones")
+        self.pull(b,self.node([memory()]))
+        self.assertFalse(b.api.mem)
+
+    def test_delete_does_not_erase_edited_lesson(self):
+        a,b=self.node(les=[lesson()]),self.node(les=[lesson(1,4)])
+        a.api.les.clear()
+        a.ingest({"tombstones":[lifecycle.marker("lessons",lesson(),at(6))]})
+        self.assertEqual(self.pull(b,a)["conflicts"],1)
+        self.assertEqual(b.api.les["les_1"],lesson(1,4))
+        self.assertFalse(b.api.writes)
+
+    def test_delete_not_replayed_after_failed_native_read(self):
+        a,b=self.node([memory()]),self.node([memory()])
+        a.api.mem.clear()
+        a.ingest({"tombstones":[lifecycle.marker("memories",memory(),at(2))]})
+        with patch.object(b,"api",side_effect=Failure("HTTP 500")),self.assertRaises(Failure):
+            self.pull(b,a)
+        self.assertIsNone(b.offset(a.meta()[0]))
+        self.assertTrue(b.api.mem)
+
+    def test_full_lesson_pages_shrink_on_oversize(self):
+        rows=[lesson(i) for i in range(15)]
+        api=Native()
+        api.les={r["id"]:r for r in rows}
+        def limited(host,route):
+            if int(parse_qs(urlsplit(route).query)["collectionLimit"][0])>5:
+                raise Failure("HTTP 413")
+            return api(host,route)
+        self.assertEqual(lifecycle.lessons(limited,True),rows)
+
+    def test_hidden_soft_delete_never_resurrected_by_skip(self):
+        a=self.node(les=[lesson()])
+        b=self.node(les=[dict(lesson(),deleted=True)])
+        self.pull(b,a)
+        self.assertTrue(b.api.les["les_1"]["deleted"])
+        self.assertFalse(b.api.writes)
+
     def test_concurrent_edit_and_burst_block(self):
         rows=[memory(i) for i in range(12)]
         a=self.node(rows)
@@ -210,6 +265,42 @@ class Suite(unittest.TestCase):
         self.assertFalse(journal_service.all_ready(j,peers,lambda p:head("same")))
         self.assertTrue(journal_service.all_ready(j,peers,head))
         self.assertTrue(journal_service.all_ready(j,peers,lambda p:self.fail("offline restart blocked")))
+
+    def test_v4_service_against_three_http_peers(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root=Path(tmp)
+            token="n"*64
+            hosts={f"{i}.test.ts.net":stack.enter_context(journal_service.listener(
+                self.node([memory(i)],[lesson(i)]),token,0)) for i in range(3)}
+            (root/"journal-peers.json").write_text(json.dumps(["https://"+h for h in hosts]))
+            seed=journal.Journal(root/"history.sqlite",Native(),history=True)
+            seed.scan_page(True)
+            with seed.db:
+                seed.db.execute("INSERT INTO history_flags VALUES('prepared','yes')")
+            seed.close()
+            api=Native()
+            finish=threading.Event()
+            def stream(host):
+                yield b"connected"
+                finish.wait(20)
+            for obj,key,value in [(state,"ROOT",root),(state,"HOME",root),
+                    (daemon,"PID",root/"pid"),(daemon,"STOP",root/"stop"),
+                    (transport,"events",stream),(transport,"secret",lambda:"unused"),
+                    (transport,"Tailnet",lambda host,**kw:http.client.HTTPConnection(*hosts[host],timeout=4))]:
+                stack.enter_context(patch.object(obj,key,value))
+            with ThreadPoolExecutor(1) as pool:
+                task=pool.submit(journal_service.run,port=0,api=api,token=token,history=True)
+                try:
+                    end=time.monotonic()+10
+                    while len(api.writes)<6 and not task.done() and time.monotonic()<end:
+                        time.sleep(.05)
+                    self.assertEqual(len(api.les),3)
+                    self.assertEqual(len(api.mem),3)
+                finally:
+                    (root/"stop").touch()
+                    finish.set()
+                self.assertEqual(task.result(timeout=10),0)
+            self.assertFalse((root/"journal.sqlite").exists())
 
     def test_initial_history_repair_in_large_buckets(self):
         rows=[lesson(i) for i in range(420)]
