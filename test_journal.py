@@ -494,7 +494,7 @@ os._exit(17)
         with patch.object(transport, "request", side_effect=AssertionError):
             report = doctor.journal_trial(samples)
             self.assertEqual(report, dict(nodes=4,directions=12,keys=5,simulated_writes=12,
-                                         repeat_writes=0,conflicts=0,native_edge_differences=0,unresolved_keys=0,converged=True))
+                                         repeat_writes=0,conflicts=0,native_graph_differences=0,unresolved_keys=0,converged=True))
             samples["b"][0]["memories"][-1]["text"] = "conflicting"
             self.assertFalse(doctor.journal_trial(samples)["converged"])
             self.assertEqual(doctor.conflict_summary(samples), {"memories/other":1})
@@ -583,6 +583,37 @@ os._exit(17)
         self.publish("b",dict(graphEdges=[self.edge(["b","c"])]))
         self.assertEqual(self.pull()["conflicts"],1)
         self.assertEqual(self.apps["b"].posts,0)
+
+    def test_graph_order_and_file_convergence(self):
+        ids = [str(i) for i in range(41)]
+        p = dict(role="summary", location="src/a.py", status="active", issue="sync")
+        node = dict(id="n", name="a.py", type="file", properties=p,
+                    createdAt=row(1)["updatedAt"], sourceObservationIds=ids[:32])
+        alt = dict(node, properties=dict(p, path="src/a.py", role="description"),
+                   sourceObservationIds=ids[9:])
+        for name in "abcd":
+            rich = name in "bd"
+            self.publish(name, dict(graphNodes=[alt if rich else node], graphEdges=[
+                self.edge(["b","a"] if rich else ["a","b"]),
+                dict(self.edge(["b","c","a"] if rich else ["a","b"]), id="e2")]))
+        for _ in range(3):
+            for dst in "abcd":
+                for src in "abcd":
+                    if dst != src:
+                        self.assertEqual(self.pull(dst,src)["conflicts"],0)
+        for name, j in self.nodes.items():
+            self.assertEqual(j.manifest(), self.nodes["b"].manifest())
+            self.assertEqual(self.apps[name].posts,0)
+            self.assertEqual(j.meta()[1], 3 if name in "bd" else 6)
+        db = self.nodes["a"].db
+        self.assertEqual(db.execute("SELECT count(*) FROM graph_alternatives").fetchone()[0],3)
+        self.assertEqual(db.execute("SELECT count(*) FROM native_edges").fetchone()[0],3)
+        self.assertIn(node, [json.loads(x) for x, in db.execute("SELECT body FROM graph_alternatives")])
+        for attrs in (dict(path="other/a.py"),dict(issue="different"),dict(status="closed")):
+            bad = dict(alt, properties={**alt["properties"], **attrs})
+            self.assertIsNone(adapter.preferred_graph("graphNodes",node,bad))
+        for attrs in (dict(type="user"),dict(stale=True),dict(sourceObservationIds=["unrelated"])):
+            self.assertIsNone(adapter.preferred_graph("graphNodes",node,{**alt, **attrs}))
 
     def test_crystal_reference_is_local(self):
         ref = "crys_abcdef12_123456abcdef"

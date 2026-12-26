@@ -302,7 +302,7 @@ def journal_trial(samples, start="1970-01-01T00:00:00.000Z"):
         collisions = sum(j.db.execute("SELECT count(*) FROM collisions").fetchone()[0] for j in nodes)
         unresolved = {k for j in nodes for k, in j.db.execute("SELECT DISTINCT k FROM variants")}
         return dict(nodes=len(nodes), directions=len(pairs), keys=len(expected), simulated_writes=initial,
-                    native_edge_differences=sum(j.db.execute("SELECT count(*) FROM native_edges").fetchone()[0] for j in nodes),
+                    native_graph_differences=sum(j.db.execute("SELECT count(*) FROM native_edges").fetchone()[0] for j in nodes),
                     unresolved_keys=len(unresolved),
                     repeat_writes=sum(writes)-initial, conflicts=collisions,
                     converged=complete and caught_up and not unresolved and all(m == roots[0] for m in roots))

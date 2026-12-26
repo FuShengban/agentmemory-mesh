@@ -115,6 +115,61 @@ def edge_extension(short, long):
     return other(short) == other(long)
 
 
+def preferred_graph(scope, left, right):
+    """Return one observed row for Mesh only. Never synthesize native evidence."""
+    if scope == "graphEdges":
+        if edge_extension(left, right):
+            return right
+        if edge_extension(right, left):
+            return left
+    if scope not in ("graphNodes", "graphEdges"):
+        return None
+    import json
+    def comparable(row):
+        omit = {"sourceObservationIds"}
+        if scope == "graphNodes":
+            omit.add("properties")
+        return json.dumps({k:v for k,v in row.items() if k not in omit},
+                          sort_keys=True, allow_nan=False)
+    if comparable(left) != comparable(right):
+        return None
+    evidence = []
+    for row in (left, right):
+        ids = row.get("sourceObservationIds")
+        if (row.get("stale") or row.get("isLatest") is False or
+                not isinstance(ids, list) or not 0 < len(ids) <= 32 or
+                not all(isinstance(i, str) and i.strip() for i in ids) or
+                len(set(ids)) != len(ids)):
+            return None
+        evidence.append(set(ids))
+    a, b = evidence
+    if scope == "graphEdges":
+        # A full rolling window can have dropped older IDs. Order matters there.
+        if max(len(a), len(b)) == 32 or not (a <= b or b <= a):
+            return None
+        return max((left, right), key=lambda r: (len(r["sourceObservationIds"]),
+                                                  r["sourceObservationIds"]))
+    # Only file descriptions with an independently corroborated path qualify.
+    # Require majority overlap in both windows. Preserve both roles in the journal.
+    from pathlib import PureWindowsPath
+    if left.get("type") != "file" or 2 * len(a & b) <= max(len(a), len(b)):
+        return None
+    for sparse, detailed in ((left, right), (right, left)):
+        p, q = sparse["properties"], detailed["properties"]
+        if "path" in p or not all(isinstance(s, str) and s.strip() for s in
+                                 (p.get("role"), q.get("role"), q.get("path"), p.get("location"))):
+            continue
+        if set(p) != {"role", "location", "issue", "status"} or set(q) != set(p) | {"path"}:
+            continue
+        if any(json.dumps(p[k], sort_keys=True) != json.dumps(q[k], sort_keys=True)
+               for k in p if k != "role"):
+            continue
+        path = PureWindowsPath(q["path"])
+        if path == PureWindowsPath(p["location"]) and path.name == left["name"]:
+            return detailed
+    return None
+
+
 def portable(scope, row):
     """0.9.40 creates machine-local crystal objects outside the seven mesh scopes."""
     if scope == "actions" and "crystallizedInto" in row:

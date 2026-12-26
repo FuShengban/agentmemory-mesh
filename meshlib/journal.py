@@ -53,6 +53,8 @@ def open_db(path, start):
         CREATE TABLE IF NOT EXISTS missing(k TEXT PRIMARY KEY, observed REAL);
         CREATE TABLE IF NOT EXISTS native_edges(
             k TEXT PRIMARY KEY, body BLOB);
+        CREATE TABLE IF NOT EXISTS graph_alternatives(
+            k TEXT, hash TEXT, body BLOB, PRIMARY KEY(k,hash));
         CREATE TABLE IF NOT EXISTS crystal_conflicts(
             k TEXT, hash TEXT, peer TEXT, body BLOB, PRIMARY KEY(k,hash,peer));
         CREATE TABLE IF NOT EXISTS variants(
@@ -172,30 +174,35 @@ class Journal:
                 accepted[key] = (scope, ts, digest, row)
         return accepted, ties
 
-    def _edge_tie(self, key, prior, peer, incoming):
+    def _graph_tie(self, key, prior, peer, incoming):
         current = self.db.execute(
-            "SELECT body FROM current_rows WHERE k=? AND hash=? AND scope='graphEdges'",
+            "SELECT body,scope FROM current_rows WHERE k=? AND hash=? AND scope IN ('graphEdges','graphNodes')",
             (key, prior)).fetchone()
         if not current:
             return False
         existing = json.loads(current[0])
-        if adapter.edge_extension(incoming, existing):
+        scope = current[1]
+        winner = adapter.preferred_graph(scope, existing, incoming)
+        if winner is None:
+            return False
+        if self.db.execute("SELECT 1 FROM variants WHERE k=?", (key,)).fetchone():
+            return False
+        other = incoming if winner is existing else existing
+        self.db.execute("INSERT OR IGNORE INTO graph_alternatives VALUES(?,?,?)",
+                        (key, conflict.digest(other), encode(other)))
+        if winner is existing:
             if peer == LOCAL:
                 self.db.execute("INSERT OR REPLACE INTO native_edges VALUES(?,?)",
                                 (key, encode(incoming)))
             return True
-        if not adapter.edge_extension(existing, incoming):
-            return False
-        if self.db.execute("SELECT 1 FROM variants WHERE k=?", (key,)).fetchone():
-            return False
         # The native LWW endpoint ignores equal timestamps. Promote the richer
         # observed version only in Mesh and retain proof of the native difference.
         if peer == LOCAL:
             self.db.execute("DELETE FROM native_edges WHERE k=?", (key,))
         else:
             self.db.execute("INSERT OR IGNORE INTO native_edges VALUES(?,?)", (key, current[0]))
-        _, ts, digest = describe("graphEdges", incoming)
-        self._put(key, "graphEdges", ts, digest, incoming, peer)
+        _, ts, digest = describe(scope, incoming)
+        self._put(key, scope, ts, digest, incoming, peer)
         return True
 
     def ingest(self, page, origin=LOCAL, checkpoint=None, observed=None):
@@ -225,7 +232,7 @@ class Journal:
                     del changes[key]
                 for k, args in changes.items():
                     self._put(k, *args, origin)
-                    if args[0] == "graphEdges":
+                    if args[0] in ("graphEdges", "graphNodes"):
                         self.db.execute("DELETE FROM native_edges WHERE k=?", (k,))
                 if origin == LOCAL:
                     # Crystallization can update only the local pointer without
@@ -235,13 +242,14 @@ class Journal:
                         if k not in changes:
                             self.db.execute("UPDATE current_rows SET body=? WHERE k=? AND hash=? AND body<>?",
                                             (encode(action), k, h, encode(action)))
-                    for edge in page.get("graphEdges", []):
-                        k, _, h = describe("graphEdges", edge)
-                        self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
-                            (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
+                    for scope in ("graphEdges", "graphNodes"):
+                        for row in page.get(scope, []):
+                            k, _, h = describe(scope, row)
+                            self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
+                                (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
                 unresolved = len(blocked)
                 for key, local, other, peer, row in ties:
-                    if self._edge_tie(key, local, peer, row):
+                    if self._graph_tie(key, local, peer, row):
                         continue
                     unresolved += 1
                     self.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
