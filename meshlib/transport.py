@@ -51,7 +51,7 @@ def address(host):
 class Tailnet(http.client.HTTPSConnection):
     def connect(self):
         target = address(self.host)
-        with socket.create_connection((target, 443), timeout=8) as raw:
+        with socket.create_connection((target, self.port), timeout=8) as raw:
             self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
         self.sock.settimeout(self.timeout)
 

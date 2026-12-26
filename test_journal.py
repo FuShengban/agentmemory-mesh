@@ -682,3 +682,17 @@ os._exit(17)
         with patch.object(state,"HOME",self.root),patch.object(state,"request",
                 return_value={"peers":[{"name":"n","url":"https://a.test.ts.net/"}]}):
             self.assertEqual(state.registered(),{"https://a.test.ts.net":"n"})
+
+    def test_journal_uses_dedicated_tls_port(self):
+        import socket
+        class StopDial(Exception):
+            pass
+        for port in (443, journal_service.PRIVATE_PORT):
+            conn = transport.Tailnet("one.fixture.ts.net", port=port)
+            with patch.object(transport, "address",return_value="100.64.0.1"), \
+                    patch.object(socket, "create_connection",side_effect=StopDial) as dial:
+                with self.assertRaises(StopDial):
+                    conn.connect()
+                dial.assert_called_once_with(("100.64.0.1",port),timeout=8)
+        self.assertEqual(journal_service.PRIVATE_PORT,9443)
+        self.assertNotIn(journal_service.PRIVATE_PORT, (443,8443,10000))

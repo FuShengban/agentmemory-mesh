@@ -12,6 +12,7 @@ from . import daemon, journal, replica, scheduler, state, transport
 from .transport import Failure, LOCAL
 
 PATH = "/mesh-v1"
+PRIVATE_PORT = 9443
 DATABASE = state.ROOT / "journal.sqlite"
 
 
@@ -89,7 +90,7 @@ def follow(store, peer, token, stop):
     delay = 5
     while not stop.is_set():
         try:
-            with closing(transport.Tailnet(transport.endpoint(peer), timeout=45)) as conn:
+            with closing(transport.Tailnet(transport.endpoint(peer), port=PRIVATE_PORT, timeout=45)) as conn:
                 result = replica.pull(store, peer, lambda msg: rpc(conn, token, msg), stop=stop)
             store.status(peer, f"seq={result['seq']} pending={result['pending']} conflicts={result['conflicts']}")
             delay = 5
