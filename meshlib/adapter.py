@@ -90,3 +90,23 @@ def stored_form(scope, row):
     if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
         raise Failure("unsupported graph provenance")
     return {**row, "sourceObservationIds": list(dict.fromkeys(ids))[-32:]}
+
+
+def edge_extension(short, long):
+    """True only when one real, current edge adds evidence without losing or reordering it."""
+    field = "sourceObservationIds"
+    a, b = short.get(field), long.get(field)
+    if not isinstance(a, list) or not isinstance(b, list) or not 0 < len(a) < len(b) <= 32:
+        return False
+    if short.get("stale") or short.get("isLatest") is False:
+        return False
+    if not all(isinstance(x, str) and x.strip() for x in a + b):
+        return False
+    keys = set(a)
+    if len(keys) != len(a) or len(set(b)) != len(b) or [x for x in b if x in keys] != a:
+        return False
+    def other(row):
+        import json
+        return json.dumps({k:v for k,v in row.items() if k != field},
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return other(short) == other(long)

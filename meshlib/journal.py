@@ -41,6 +41,8 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS offsets(
             peer TEXT PRIMARY KEY, epoch TEXT, seq INTEGER, audited REAL, checked REAL);
         CREATE TABLE IF NOT EXISTS missing(k TEXT PRIMARY KEY, observed REAL);
+        CREATE TABLE IF NOT EXISTS native_edges(
+            k TEXT PRIMARY KEY, body BLOB);
         CREATE TABLE IF NOT EXISTS variants(
             k TEXT, local_hash TEXT, other_hash TEXT, body BLOB,
             PRIMARY KEY(k,local_hash,other_hash));
@@ -89,6 +91,7 @@ class Journal:
             self.db.execute("INSERT OR REPLACE INTO missing VALUES(?,?)", (key, time.time()))
             self.db.execute("DELETE FROM current_rows WHERE k=?", (key,))
             self.db.execute("DELETE FROM variants WHERE k=?", (key,))
+            self.db.execute("DELETE FROM native_edges WHERE k=?", (key,))
             self.roots.pop(key[:2], None)
 
     def held(self, key, observed):
@@ -136,6 +139,32 @@ class Journal:
                 accepted[key] = (scope, ts, digest, row)
         return accepted, ties
 
+    def _edge_tie(self, key, prior, peer, incoming):
+        current = self.db.execute(
+            "SELECT body FROM current_rows WHERE k=? AND hash=? AND scope='graphEdges'",
+            (key, prior)).fetchone()
+        if not current:
+            return False
+        existing = json.loads(current[0])
+        if adapter.edge_extension(incoming, existing):
+            if peer == LOCAL:
+                self.db.execute("INSERT OR REPLACE INTO native_edges VALUES(?,?)",
+                                (key, encode(incoming)))
+            return True
+        if not adapter.edge_extension(existing, incoming):
+            return False
+        if self.db.execute("SELECT 1 FROM variants WHERE k=?", (key,)).fetchone():
+            return False
+        # The native LWW endpoint ignores equal timestamps. Promote the richer
+        # observed version only in Mesh and retain proof of the native difference.
+        if peer == LOCAL:
+            self.db.execute("DELETE FROM native_edges WHERE k=?", (key,))
+        else:
+            self.db.execute("INSERT OR IGNORE INTO native_edges VALUES(?,?)", (key, current[0]))
+        _, ts, digest = describe("graphEdges", incoming)
+        self._put(key, "graphEdges", ts, digest, incoming, peer)
+        return True
+
     def ingest(self, page, origin=LOCAL, checkpoint=None, observed=None):
         # Source scans and SSE are observations. Only inbound remote rows POST.
         # Do not hold the SQLite transaction or block HTTP readers during the POST.
@@ -153,7 +182,18 @@ class Journal:
             with self.lock, self.db:
                 for k, args in changes.items():
                     self._put(k, *args, origin)
+                    if args[0] == "graphEdges":
+                        self.db.execute("DELETE FROM native_edges WHERE k=?", (k,))
+                if origin == LOCAL:
+                    for edge in page.get("graphEdges", []):
+                        k, _, h = describe("graphEdges", edge)
+                        self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
+                            (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
+                unresolved = 0
                 for key, local, other, peer, row in ties:
+                    if self._edge_tie(key, local, peer, row):
+                        continue
+                    unresolved += 1
                     self.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
                                     (key, local, other, peer))
                     self.db.execute("""INSERT OR IGNORE INTO variants
@@ -161,7 +201,7 @@ class Journal:
                         (other, encode(row), key, local))
                 if checkpoint:
                     self._save(*checkpoint)
-            return len(changes), len(ties)
+            return len(changes), unresolved
 
     def verify(self, changes):
         earliest = min(v[1] for v in changes.values())
@@ -254,6 +294,7 @@ class Journal:
                                         (time.time(), initial))
                         self.db.execute("DELETE FROM current_rows WHERE k IN (SELECT k FROM missing)")
                         self.db.execute("DELETE FROM variants WHERE k IN (SELECT k FROM missing)")
+                        self.db.execute("DELETE FROM native_edges WHERE k IN (SELECT k FROM missing)")
                         self.roots.clear()
                         self.db.execute("DELETE FROM scanned_keys")
                         self.db.execute("UPDATE journal_meta SET complete=?", (time.time(),))

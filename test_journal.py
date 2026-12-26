@@ -492,7 +492,7 @@ os._exit(17)
         with patch.object(transport, "request", side_effect=AssertionError):
             report = doctor.journal_trial(samples)
             self.assertEqual(report, dict(nodes=4,directions=12,keys=5,simulated_writes=12,
-                                         repeat_writes=0,conflicts=0,unresolved_keys=0,converged=True))
+                                         repeat_writes=0,conflicts=0,native_edge_differences=0,unresolved_keys=0,converged=True))
             samples["b"][0]["memories"][-1]["text"] = "conflicting"
             self.assertFalse(doctor.journal_trial(samples)["converged"])
             self.assertEqual(doctor.conflict_summary(samples), {"memories/other":1})
@@ -537,3 +537,47 @@ os._exit(17)
         with patch("sys.stdout", io.StringIO()) as output:
             self.assertEqual(doctor.audit(["peer"], journal.START, get, trial=True), 3)
         self.assertIn("'unresolved_keys': 1",output.getvalue())
+
+    def edge(self, ids, **attrs):
+        return dict(id="e", type="link", sourceNodeId="n", targetNodeId="m",
+                    createdAt=row(1)["updatedAt"], sourceObservationIds=ids, **attrs)
+
+    def test_provenance_safety(self):
+        edge = self.edge
+        self.assertTrue(adapter.edge_extension(edge(["a","c"]), edge(["a","b","c"])))
+        for a,b in [([],["b"]),(["a"],["a","a"]),(["a"],["b","c"]),
+                    (["b","a"],["a","b","c"]),(["a"],["a",""]),
+                    (["a"],["a"]+[str(i) for i in range(32)])]:
+            self.assertFalse(adapter.edge_extension(edge(a),edge(b)))
+        for field in ({"weight":0.2},{"isLatest":False},{"stale":True}):
+            self.assertFalse(adapter.edge_extension(edge(["a"]),edge(["a","b"],**field)))
+        self.assertFalse(adapter.edge_extension(edge(["a"],stale=True),edge(["a","b"],stale=True)))
+
+    def test_edge_convergence_is_not_native_confirmation(self):
+        small = dict(graphEdges=[self.edge(["b"])])
+        large = dict(graphEdges=[self.edge(["a","b"])])
+        for n in "abcd":
+            self.publish(n, large if n=="d" else small)
+        for _ in range(2):
+            for d in "abcd":
+                for s in "abcd":
+                    if d != s:
+                        self.assertEqual(self.pull(d,s)["conflicts"],0)
+        for n,j in self.nodes.items():
+            self.assertEqual(j.manifest(), self.nodes["d"].manifest())
+            self.assertEqual(self.apps[n].posts,0)
+            self.assertEqual(j.db.execute("SELECT count(*) FROM native_edges").fetchone()[0], int(n!="d"))
+        j = self.nodes["a"]
+        j.close()
+        j = self.add("a")
+        self.assertEqual(j.meta()[1],2)
+        self.assertEqual(json.loads(j.db.execute("SELECT body FROM native_edges").fetchone()[0]), small["graphEdges"][0])
+        j.ingest(large)
+        self.assertFalse(j.db.execute("SELECT * FROM native_edges").fetchall())
+        self.assertEqual(j.meta()[1],2)
+
+    def test_disjoint_provenance_never_auto_unions(self):
+        self.publish("a",dict(graphEdges=[self.edge(["a","b"])]))
+        self.publish("b",dict(graphEdges=[self.edge(["b","c"])]))
+        self.assertEqual(self.pull()["conflicts"],1)
+        self.assertEqual(self.apps["b"].posts,0)

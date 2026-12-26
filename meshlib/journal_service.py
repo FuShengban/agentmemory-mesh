@@ -209,5 +209,6 @@ def show():
         for row in db.execute("SELECT name,datetime(at,'unixepoch'),outcome FROM health"):
             print(*row)
         print("held after disappearance:", db.execute("SELECT count(*) FROM missing").fetchone()[0])
+        print("native graph edges behind Mesh:", db.execute("SELECT count(*) FROM native_edges").fetchone()[0])
         print("unresolved keys:", db.execute("SELECT count(DISTINCT k) FROM variants").fetchone()[0])
         print("historical peer conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])
