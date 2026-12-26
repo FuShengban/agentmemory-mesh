@@ -80,7 +80,10 @@ class Reply(dict):
 
 
 def request(base, route, data=None):
-    path = route if route == "health" else "mesh/" + route
+    native = route == "import" or route.startswith("crystals?")
+    if native and base != LOCAL:
+        raise Failure("local API only")
+    path = route if route == "health" or native else "mesh/" + route
     started = time.monotonic()
     with response(base, path, data, 10 if route == "health" else 180) as result:
         raw = result.read(16_777_217)

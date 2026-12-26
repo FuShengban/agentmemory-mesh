@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from threading import RLock
 
-from . import adapter, conflict
+from . import adapter, conflict, crystals
 from .transport import Failure, LOCAL, request
 from .state import stamp
 
@@ -20,7 +20,9 @@ def encode(data):
 
 
 def describe(scope, row):
-    if scope not in adapter.SCOPES:
+    if scope == "crystals":
+        crystals.sources(row)
+    elif scope not in adapter.SCOPES:
         raise Failure("unknown collection")
     ident, ts = adapter.identity(scope, row)
     return conflict.digest([scope, ident]), ts, conflict.digest(adapter.portable(scope, adapter.stored_form(scope, row)))
@@ -51,6 +53,8 @@ def open_db(path, start):
         CREATE TABLE IF NOT EXISTS missing(k TEXT PRIMARY KEY, observed REAL);
         CREATE TABLE IF NOT EXISTS native_edges(
             k TEXT PRIMARY KEY, body BLOB);
+        CREATE TABLE IF NOT EXISTS crystal_conflicts(
+            k TEXT, hash TEXT, peer TEXT, body BLOB, PRIMARY KEY(k,hash,peer));
         CREATE TABLE IF NOT EXISTS variants(
             k TEXT, local_hash TEXT, other_hash TEXT, body BLOB,
             PRIMARY KEY(k,local_hash,other_hash));
@@ -77,7 +81,8 @@ def open_db(path, start):
 
 
 class Journal:
-    def __init__(self, path, api=request, retain=50000, start=START):
+    def __init__(self, path, api=request, retain=50000, start=START, *, scan_crystals=False):
+        self.scan_crystals = scan_crystals
         self.start = cutoff(start)
         self.start_ms = round(datetime.fromisoformat(self.start).timestamp()*1000)
         self.db = open_db(path, self.start)
@@ -133,6 +138,8 @@ class Journal:
         if origin == LOCAL:
             self.db.execute("DELETE FROM missing WHERE k=?", (key,))
         self.roots.pop(key[:2], None)
+        if scope == "crystals":
+            self.db.execute("DELETE FROM crystal_conflicts WHERE k=? AND hash=?", (key, digest))
 
     def _select(self, page, origin, observed):
         accepted, ties = {}, []
@@ -151,7 +158,7 @@ class Journal:
                 if prior:
                     if digest == prior[1]:
                         continue
-                    if prior[0] == ts or scope == "relations":
+                    if prior[0] == ts or scope in ("relations", "crystals"):
                         ties.append((key, prior[1], digest, origin, row))
                         continue
                     if ts < prior[0]:
@@ -197,15 +204,25 @@ class Journal:
         with self.writer:
             with self.lock:
                 changes, ties = self._select(page, origin, time.time() if observed is None else observed)
+            blocked = []
             if origin != LOCAL and changes:
                 payload = {}
                 for scope, _, _, row in changes.values():
                     payload.setdefault(scope, []).append(row)
+                batch = payload.pop("crystals", [])
+                native = {k:v for k,v in changes.items() if v[0] != "crystals"}
                 count = adapter.receive(payload, self.api)
-                if count != len(changes):
+                if count != len(native):
                     # A count alone cannot tell a lost reply from a newer local row.
-                    self.verify(changes)
+                    self.verify(native)
+                if batch:
+                    blocked = crystals.receive(self.api, batch)
             with self.lock, self.db:
+                for row in blocked:
+                    key, _, digest = describe("crystals", row)
+                    self.db.execute("INSERT OR IGNORE INTO crystal_conflicts VALUES(?,?,?,?)",
+                                    (key, digest, origin, encode(row)))
+                    del changes[key]
                 for k, args in changes.items():
                     self._put(k, *args, origin)
                     if args[0] == "graphEdges":
@@ -222,7 +239,7 @@ class Journal:
                         k, _, h = describe("graphEdges", edge)
                         self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
                             (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
-                unresolved = 0
+                unresolved = len(blocked)
                 for key, local, other, peer, row in ties:
                     if self._edge_tie(key, local, peer, row):
                         continue
@@ -301,6 +318,8 @@ class Journal:
             since, cursor, bound, full, initial = pos
             observed = time.time()
             page, nxt = adapter.export(self.api, LOCAL, since, cursor)
+            if self.scan_crystals and not nxt:
+                page["crystals"] = list(crystals.snapshot(self.api).values())
             with self.writer:
                 if nxt:
                     with self.lock:

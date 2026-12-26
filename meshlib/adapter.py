@@ -38,7 +38,9 @@ def identity(scope, item):
         raise Failure("invalid record")
     fields = ["id"]
     ts = item.get("updatedAt")
-    if scope == "relations":
+    if scope == "crystals":
+        ts = item.get("createdAt")
+    elif scope == "relations":
         fields = ["sourceId", "targetId", "type"]
         ts = item.get("createdAt")
     elif scope == "graphEdges":

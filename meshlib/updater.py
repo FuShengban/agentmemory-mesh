@@ -10,7 +10,7 @@ from . import VERSION, state
 
 
 RUNTIME = {"meshlib/" + name + ".py" for name in (
-            "__init__", "cli", "core", "transport", "adapter", "scheduler", "state",
+            "__init__", "cli", "core", "transport", "adapter", "crystals", "scheduler", "state",
             "journal", "journal_service", "replica", "conflict", "daemon", "doctor", "dashboard", "updater")}
 
 def version(value):

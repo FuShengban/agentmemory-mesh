@@ -165,7 +165,8 @@ def run(*, port=43119, api=transport.request, start=journal.START):
     if api(LOCAL, "health").get("version") != "0.9.40":
         raise Failure("unverified local journal storage semantics")
     stop, rescan, ready = Event(), Event(), Event()
-    with state.exclusive(), state.legacy_guard(), closing(journal.Journal(DATABASE, api, start=start)) as store:
+    with state.exclusive(), state.legacy_guard(), closing(
+            journal.Journal(DATABASE, api, start=start, scan_crystals=True)) as store:
         with listener(store, token, port=port, ready=ready):
             daemon.STOP.unlink(missing_ok=True)
             daemon.PID.write_text(str(os.getpid()))
@@ -214,4 +215,5 @@ def show():
         print("held after disappearance:", db.execute("SELECT count(*) FROM missing").fetchone()[0])
         print("native graph edges behind Mesh:", db.execute("SELECT count(*) FROM native_edges").fetchone()[0])
         print("unresolved keys:", db.execute("SELECT count(DISTINCT k) FROM variants").fetchone()[0])
+        print("blocked crystals:", db.execute("SELECT count(DISTINCT k) FROM crystal_conflicts").fetchone()[0])
         print("historical peer conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])

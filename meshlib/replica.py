@@ -7,7 +7,7 @@ from .conflict import digest as fingerprint
 from .adapter import portable
 from .transport import Failure, LOCAL
 
-WIRE = 2
+WIRE = 3
 HEX = re.compile("[a-f0-9]{64}")
 BUDGET = MAX_BYTES - 2048
 
@@ -90,7 +90,7 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
                     j.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
                                  (key, found[1], h, peer))
                 continue
-            if not found or (h != found[1] and (ts >= found[0] or found[2] == "relations")):
+            if not found or (h != found[1] and (ts >= found[0] or found[2] in ("relations", "crystals"))):
                 wanted[key] = (ts, h)
     if not wanted and checkpoint:
         j.save(*checkpoint)

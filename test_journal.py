@@ -52,6 +52,8 @@ class Memory:
         assert host == LOCAL
         if route == "health":
             return {"version":"0.9.40"}
+        if route.startswith("crystals?limit="):
+            return {"success": True, "crystals": []}
         with self.lock:
             if body is not None:
                 assert route == "receive"

@@ -15,3 +15,5 @@
 !.gitattributes
 !phase2.py
 !test_phase2.py
+!meshlib/crystals.py
+!test_crystals.py
