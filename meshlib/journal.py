@@ -23,7 +23,7 @@ def describe(scope, row):
     if scope not in adapter.SCOPES:
         raise Failure("unknown collection")
     ident, ts = adapter.identity(scope, row)
-    return conflict.digest([scope, ident]), ts, conflict.digest(row)
+    return conflict.digest([scope, ident]), ts, conflict.digest(adapter.stored_form(scope, row))
 
 
 def open_db(path):

@@ -50,6 +50,8 @@ class Memory:
 
     def __call__(self, host, route, body=None):
         assert host == LOCAL
+        if route == "health":
+            return {"version":"0.9.40"}
         with self.lock:
             if body is not None:
                 assert route == "receive"
@@ -494,3 +496,19 @@ os._exit(17)
             samples["b"][0]["memories"][-1]["text"] = "conflicting"
             self.assertFalse(doctor.journal_trial(samples)["converged"])
             self.assertEqual(doctor.conflict_summary(samples), {"memories/other":1})
+
+    def test_graph_storage_semantics(self):
+        from meshlib import doctor
+        ids = [str(n) for n in range(40)] + ["3", "10"]
+        edge = dict(id="edge",type="link",sourceNodeId="x",targetNodeId="y",
+                    createdAt=row(1)["updatedAt"],sourceObservationIds=ids)
+        original = dict({s:[] for s in adapter.SCOPES},graphEdges=[edge])
+        limited = adapter.stored_form("graphEdges", edge)
+        self.assertEqual(limited["sourceObservationIds"], ids[8:40])
+        self.assertEqual(len(edge["sourceObservationIds"]), 42)
+        samples = {"a":[original],"b":[dict(original,graphEdges=[limited])]}
+        self.assertEqual(doctor.conflict_summary(samples),{"graphEdges/sourceObservationIds":1})
+        self.assertFalse(doctor.conflict_summary(samples, stored=True))
+        self.assertTrue(doctor.journal_trial(samples)["converged"])
+        limited["sourceObservationIds"].reverse()
+        self.assertFalse(doctor.journal_trial(samples)["converged"])

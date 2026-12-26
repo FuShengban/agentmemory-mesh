@@ -128,8 +128,10 @@ def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
     if trial:
         trial_result = journal_trial(samples)
         print("in-memory journal trial", trial_result)
-        if trial_result["conflicts"]:
-            print("distinct conflicts", conflict_summary(samples))
+        differences = conflict_summary(samples)
+        if differences:
+            print("raw differences at equal versions", differences)
+            print("differences after 0.9.40 storage rules", conflict_summary(samples, stored=True))
     if rehearse:
         simulate(samples, since)
         if snapshots[LOCAL]:
@@ -149,7 +151,7 @@ def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
     return int(mismatch)
 
 
-def conflict_summary(samples):
+def conflict_summary(samples, stored=False):
     """Only counts and known schema field names; never expose keys, custom names or values."""
     from collections import Counter
     from .journal import describe
@@ -161,6 +163,8 @@ def conflict_summary(samples):
         for page in pages:
             for scope in adapter.SCOPES:
                 for record in page[scope]:
+                    if stored:
+                        record = adapter.stored_form(scope, record)
                     key, stamp, _ = describe(scope, record)
                     token = (scope, key, None if scope == "relations" else stamp)
                     before = seen.setdefault(token, record)

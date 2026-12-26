@@ -80,3 +80,13 @@ def receive(payload, api):
             result.get("errors") or result.get("rejected") or result.get("ok") is False):
         raise Failure("invalid acknowledgement")
     return count
+
+
+def stored_form(scope, row):
+    """0.9.40 persistGraphRecords/bounded: insertion-order uniqueness, then tail 32."""
+    if scope not in ("graphNodes", "graphEdges"):
+        return row
+    ids = row.get("sourceObservationIds", [])
+    if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
+        raise Failure("unsupported graph provenance")
+    return {**row, "sourceObservationIds": list(dict.fromkeys(ids))[-32:]}

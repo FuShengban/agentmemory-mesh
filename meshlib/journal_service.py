@@ -161,6 +161,8 @@ def run(*, port=43119, api=transport.request):
         transport.endpoint(peer)
     if not token or token == transport.secret():
         raise Failure("use a separate MESH_JOURNAL_TOKEN")
+    if api(LOCAL, "health").get("version") != "0.9.40":
+        raise Failure("unverified local journal storage semantics")
     stop, rescan, ready = Event(), Event(), Event()
     with state.exclusive(), state.legacy_guard(), closing(journal.Journal(DATABASE, api)) as store:
         with listener(store, token, port=port, ready=ready):
