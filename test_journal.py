@@ -479,3 +479,18 @@ os._exit(17)
         j = self.add("b")
         self.assertEqual(self.pull(audit=True)["received"], 0)
         self.assertEqual(j.manifest(), {})
+
+    def test_journal_trial_without_persistent_state(self):
+        from meshlib import doctor
+        samples = {}
+        for n in "abcd":
+            page = {s:[] for s in adapter.SCOPES}
+            page["memories"] = [row(n),row("shared")]
+            samples[n] = [page]
+        with patch.object(transport, "request", side_effect=AssertionError):
+            report = doctor.journal_trial(samples)
+            self.assertEqual(report, dict(nodes=4,directions=12,keys=5,simulated_writes=12,
+                                         repeat_writes=0,conflicts=0,converged=True))
+            samples["b"][0]["memories"][-1]["text"] = "conflicting"
+            self.assertFalse(doctor.journal_trial(samples)["converged"])
+            self.assertEqual(doctor.conflict_summary(samples), {"memories/other":1})

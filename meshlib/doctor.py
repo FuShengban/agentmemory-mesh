@@ -74,7 +74,7 @@ def compare(since):
         mismatch |= bool(missing or extra or changed)
     return int(mismatch)
 
-def audit(peers, since, api=request, limit=20, rehearse=False):
+def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
     """One read per node per page. Compare all directions without storing payloads."""
     import time
     from itertools import combinations
@@ -93,7 +93,7 @@ def audit(peers, since, api=request, limit=20, rehearse=False):
         cursor = None
         for _ in range(limit):
             page, cursor = adapter.export(api, node, since, cursor)
-            if rehearse:
+            if rehearse or trial:
                 import json
                 size += len(json.dumps(page))
                 if size > 16_000_000:
@@ -125,6 +125,11 @@ def audit(peers, since, api=request, limit=20, rehearse=False):
                 print(node, reason(exc))
     if len(snapshots) != len(nodes):
         return 2
+    if trial:
+        trial_result = journal_trial(samples)
+        print("in-memory journal trial", trial_result)
+        if trial_result["conflicts"]:
+            print("distinct conflicts", conflict_summary(samples))
     if rehearse:
         simulate(samples, since)
         if snapshots[LOCAL]:
@@ -139,7 +144,35 @@ def audit(peers, since, api=request, limit=20, rehearse=False):
         print("local" if a == LOCAL else a, b, "only-left", left, "only-right", right,
               "newer-version", len(changed)-ties, "same-time-conflict", ties)
         mismatch |= bool(left or right or changed)
+    if trial and (not trial_result["converged"] or trial_result["repeat_writes"]):
+        return 3
     return int(mismatch)
+
+
+def conflict_summary(samples):
+    """Only counts and known schema field names; never expose keys, custom names or values."""
+    from collections import Counter
+    from .journal import describe
+    allowed = set("id createdAt updatedAt sourceId targetId type weight confidence metadata properties "
+                  "accessCount lastAccessedAt strength importance content tags title status project "
+                  "sourceObservationIds lastUsedAt stale version isLatest sourceMemoryIds".split())
+    seen, diffs = {}, {}
+    for pages in samples.values():
+        for page in pages:
+            for scope in adapter.SCOPES:
+                for record in page[scope]:
+                    key, stamp, _ = describe(scope, record)
+                    token = (scope, key, None if scope == "relations" else stamp)
+                    before = seen.setdefault(token, record)
+                    if conflict.digest(before) == conflict.digest(record):
+                        continue
+                    fields = diffs.setdefault(token, set())
+                    for field in before.keys() | record.keys():
+                        if (field not in before or field not in record or
+                                conflict.digest(before[field]) != conflict.digest(record[field])):
+                            fields.add(field if field in allowed else "other")
+    return dict(Counter(scope + "/" + ",".join(sorted(fields))
+                        for (scope, _, _), fields in diffs.items()))
 
 
 def simulate(samples, since):
@@ -205,3 +238,61 @@ def profile(since):
         repeated = perf_counter()
         print(f"rows={sum(map(len, page.values()))} more={bool(more)} "
               f"index_ms={(indexed-start)*1000:.2f} dedup_ms={(repeated-indexed)*1000:.2f}")
+
+
+def journal_trial(samples):
+    """No listener or real receive API. Replay a delayed node against isolated replicas."""
+    from contextlib import ExitStack
+    from .journal import Journal
+    from .replica import pull, serve
+
+    writes = []
+    def receive(host, route, payload):
+        if (host, route) != (LOCAL, "receive"):
+            raise state.Failure("unexpected trial call")
+        n = sum(map(len, payload.values()))
+        writes.append(n)
+        return dict(success=True, accepted=n)
+
+    with ExitStack() as stack:
+        nodes = []
+        for _ in samples:
+            j = stack.enter_context(closing(Journal(":memory:", api=receive)))
+            with j.db:
+                j.db.execute("UPDATE journal_meta SET scanned='isolated', complete=1")
+            nodes.append(j)
+        pairs = [(i,k) for i in range(len(nodes)) for k in range(len(nodes)) if i != k]
+
+        def exchange(i, k, audit=False):
+            def remote(msg):
+                return serve(nodes[k], msg)
+            while True:
+                result = pull(nodes[i], f"fixture-{k}", remote, audit=audit)
+                if not result["pending"]:
+                    return
+
+        for i,k in pairs:
+            exchange(i,k)
+        expected = set()
+        for node, pages in zip(nodes, samples.values()):
+            for page in pages:
+                node.ingest({s:page[s] for s in adapter.SCOPES})
+            expected.update(k for k, in node.db.execute("SELECT k FROM current_rows"))
+        for i,k in pairs:
+            if i and k:
+                exchange(i,k)
+        for i,k in pairs:
+            exchange(i,k)
+        for i,k in pairs:
+            exchange(i,k)
+        initial = sum(writes)
+        for i,k in pairs:
+            exchange(i,k,True)
+        roots = [j.manifest() for j in nodes]
+        complete = all(j.db.execute("SELECT count(*) FROM current_rows").fetchone()[0]
+                       == len(expected) for j in nodes)
+        caught_up = all(nodes[i].offset(f"fixture-{k}")[1] == nodes[k].meta()[1] for i,k in pairs)
+        collisions = sum(j.db.execute("SELECT count(*) FROM collisions").fetchone()[0] for j in nodes)
+        return dict(nodes=len(nodes), directions=len(pairs), keys=len(expected), simulated_writes=initial,
+                    repeat_writes=sum(writes)-initial, conflicts=collisions,
+                    converged=complete and caught_up and not collisions and all(m == roots[0] for m in roots))

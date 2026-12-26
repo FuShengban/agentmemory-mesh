@@ -14,6 +14,7 @@ def main():
     audit = commands.add_parser("audit")
     audit.add_argument("--since", required=True)
     audit.add_argument("--rehearse", action="store_true")
+    audit.add_argument("--journal-trial", action="store_true")
     audit.add_argument("--legacy", action="store_true")
     commands.add_parser("compare").add_argument("--since", required=True)
     commands.add_parser("pack").add_argument("archive", type=Path)
@@ -44,7 +45,7 @@ def main():
         doctor.profile(args.since)
     elif mode == "audit":
         peers = state.migration_sources() if args.legacy else dict(state.jobs())
-        return doctor.audit(peers, args.since, rehearse=args.rehearse)
+        return doctor.audit(peers, args.since, rehearse=args.rehearse, trial=args.journal_trial)
     elif mode == "compare":
         return doctor.compare(args.since)
     elif mode == "pack":
