@@ -124,9 +124,9 @@ def probe(iii, worker, work):
     print("isolated reload OK")
 
 
-def drill(iii, worker, work, source):
+def drill(iii, worker, work, source, *, backup=None):
     require(source.name == "state_store.db" and source.is_dir(), "unexpected source")
-    backup, restored = work/"copy", work/"restored"
+    backup, restored = backup or work/"copy", work/"restored"
     before = inventory(source)
     shutil.copytree(source, backup, symlinks=True, copy_function=shutil.copyfile)
     for _ in range(4):
@@ -156,6 +156,7 @@ def drill(iii, worker, work, source):
     require(len(counts) >= 2, "insufficient scopes")
     require(inventory(backup) == before, "backup changed")
     print(json.dumps(dict(files=len(before), restored_counts=counts)))
+    return before
 
 
 if __name__ == "__main__":
