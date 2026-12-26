@@ -9,3 +9,6 @@
 !test_journal.py
 !shadow.py
 !test_shadow.py
+!preflight.py
+!test_preflight.py
+!CUTOVER.md
