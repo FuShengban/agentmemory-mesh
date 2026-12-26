@@ -153,8 +153,9 @@ def scans(store, stop, rescan, ready):
             retry = min(300, retry * 2)
 
 
-def run(*, port=43119, api=transport.request, start=journal.START):
-    token = os.environ.get("MESH_JOURNAL_TOKEN", "")
+def run(*, port=43119, api=transport.request, start=journal.START, token=None):
+    if token is None:
+        token = os.environ.get("MESH_JOURNAL_TOKEN", "")
     peers = json.loads((state.ROOT / "journal-peers.json").read_text("utf-8-sig"))
     if not isinstance(peers, list) or not peers or len(peers) != len(set(peers)):
         raise Failure("expected unique peer URLs")
