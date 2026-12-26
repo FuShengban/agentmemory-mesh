@@ -57,6 +57,8 @@ def open_db(path, start):
             k TEXT, hash TEXT, body BLOB, PRIMARY KEY(k,hash));
         CREATE TABLE IF NOT EXISTS crystal_conflicts(
             k TEXT, hash TEXT, peer TEXT, body BLOB, PRIMARY KEY(k,hash,peer));
+        CREATE TABLE IF NOT EXISTS crystal_alternatives(
+            k TEXT PRIMARY KEY, source_group TEXT);
         CREATE TABLE IF NOT EXISTS variants(
             k TEXT, local_hash TEXT, other_hash TEXT, body BLOB,
             PRIMARY KEY(k,local_hash,other_hash));
@@ -212,6 +214,7 @@ class Journal:
             with self.lock:
                 changes, ties = self._select(page, origin, time.time() if observed is None else observed)
             blocked = []
+            alternatives = []
             if origin != LOCAL and changes:
                 payload = {}
                 for scope, _, _, row in changes.values():
@@ -223,7 +226,7 @@ class Journal:
                     # A count alone cannot tell a lost reply from a newer local row.
                     self.verify(native)
                 if batch:
-                    blocked = crystals.receive(self.api, batch)
+                    blocked, alternatives = crystals.receive(self.api, batch)
             with self.lock, self.db:
                 for row in blocked:
                     key, _, digest = describe("crystals", row)
@@ -234,7 +237,13 @@ class Journal:
                     self._put(k, *args, origin)
                     if args[0] in ("graphEdges", "graphNodes"):
                         self.db.execute("DELETE FROM native_edges WHERE k=?", (k,))
+                for row in alternatives:
+                    key = describe("crystals", row)[0]
+                    self.db.execute("INSERT OR REPLACE INTO crystal_alternatives VALUES(?,?)",
+                                    (key, conflict.digest(crystals.sources(row))))
                 if origin == LOCAL:
+                    self.db.executemany("DELETE FROM crystal_alternatives WHERE k=?",
+                        ((describe("crystals", r)[0],) for r in page.get("crystals", [])))
                     # Crystallization can update only the local pointer without
                     # changing updatedAt. Refresh it without issuing a new sequence.
                     for action in page.get("actions", []):
@@ -347,12 +356,19 @@ class Journal:
                         self.db.execute("UPDATE scan_progress SET cursor=?", (nxt,))
                         return False
                     if full:
+                        # Keep non-native editions only while their action set is
+                        # still represented locally. Never resurrect deleted groups.
+                        groups = {conflict.digest(crystals.sources(r)) for r in page.get("crystals", [])}
+                        aliases = self.db.execute("SELECT k,source_group FROM crystal_alternatives").fetchall()
+                        self.db.executemany("INSERT OR IGNORE INTO scanned_keys VALUES(?)",
+                                            ((k,) for k,g in aliases if g in groups))
                         # A vanished local record is no longer advertised. Never
                         # turn absence in a non-snapshot scan into a remote DELETE.
                         self.db.execute("""INSERT OR REPLACE INTO missing SELECT k,? FROM current_rows
                                         WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)""",
                                         (time.time(), initial))
                         self.db.execute("DELETE FROM current_rows WHERE k IN (SELECT k FROM missing)")
+                        self.db.execute("DELETE FROM crystal_alternatives WHERE k IN (SELECT k FROM missing)")
                         self.db.execute("DELETE FROM variants WHERE k IN (SELECT k FROM missing)")
                         self.db.execute("DELETE FROM native_edges WHERE k IN (SELECT k FROM missing)")
                         self.roots.clear()

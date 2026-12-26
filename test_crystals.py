@@ -98,15 +98,50 @@ class CrystalTests(unittest.TestCase):
         self.assertEqual(self.pull(b, a)["seq"], 1)
         self.assertEqual(b.api.imports, 3)
 
-    def test_source_and_id_conflicts_do_not_block_unrelated_changes(self):
+    def test_source_editions_and_id_conflicts_do_not_block_unrelated_changes(self):
         local = crystal(1)
         a = self.node([dict(local, narrative="different"),
                        dict(local, id="other", sourceActionIds=["b1", "a1"]), crystal(3)])
         b = self.node([local])
-        self.assertEqual(self.pull(b, a)["conflicts"], 2)
+        self.assertEqual(self.pull(b, a)["conflicts"], 1)
         self.assertEqual(b.api.rows, {"c1":local, "c3":crystal(3)})
-        self.assertEqual(b.db.execute("SELECT COUNT(*) FROM crystal_conflicts").fetchone()[0], 1)
+        self.assertEqual(b.db.execute("SELECT COUNT(*) FROM crystal_alternatives").fetchone()[0], 1)
         self.assertEqual(b.db.execute("SELECT COUNT(*) FROM variants").fetchone()[0], 1)
+
+    def test_four_machines_with_independent_crystal_editions(self):
+        import rehearse
+        batches = [[dict(crystal(i % 4), id=f"{n}-{i}", narrative=f"{n} edition {i}")
+                    for i in range(count)] for n,count in enumerate([4,6,5,4])]
+        nodes = [self.node(rows) for rows in batches]
+        for n, rows in enumerate(batches):
+            report = rehearse.trial(journal.START, Native(rows))
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["simulated_writes"], 4)
+            self.assertEqual(report["mesh_only_editions"], len(rows)-4)
+        for cycle in range(3):
+            for dst in nodes:
+                for src in nodes:
+                    if dst != src:
+                        result = self.pull(dst, src, audit=True)
+                        self.assertEqual(result["conflicts"], 0)
+                        if cycle:
+                            self.assertEqual(result["received"], 0)
+                dst.scan_page(True)
+        for node in nodes:
+            self.assertEqual(node.meta()[1], 19)
+            self.assertEqual(node.manifest(), nodes[0].manifest())
+            self.assertEqual(node.api.imports, 0)
+        nodes[0].api.rows.clear()
+        nodes[0].scan_page(True)
+        self.assertEqual(nodes[0].manifest(), {})
+        self.assertEqual(self.pull(nodes[0], nodes[1], audit=True)["received"], 0)
+
+    def test_unindexed_id_with_different_body_stays_blocked(self):
+        a, b = self.node([crystal(1)]), self.node()
+        b.api.rows["c1"] = dict(crystal(1), narrative="local")
+        self.assertEqual(self.pull(b, a)["conflicts"], 1)
+        self.assertEqual(b.db.execute("SELECT COUNT(*) FROM crystal_conflicts").fetchone()[0], 1)
+        self.assertEqual(b.api.imports, 0)
 
     def test_cutoff_and_incomplete_list(self):
         b = self.node([crystal(1)], start=crystal(1)["createdAt"])

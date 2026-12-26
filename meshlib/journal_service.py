@@ -218,4 +218,5 @@ def show():
         print("preserved graph alternatives:", db.execute("SELECT count(*) FROM graph_alternatives").fetchone()[0])
         print("unresolved keys:", db.execute("SELECT count(DISTINCT k) FROM variants").fetchone()[0])
         print("blocked crystals:", db.execute("SELECT count(DISTINCT k) FROM crystal_conflicts").fetchone()[0])
+        print("Mesh-only crystal editions:", db.execute("SELECT count(*) FROM crystal_alternatives").fetchone()[0])
         print("historical peer conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])

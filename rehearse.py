@@ -51,10 +51,12 @@ def trial(start, reader=readonly):
         result = exchange(True)
         blocked = sum(node.db.execute("SELECT count(*) FROM " + table).fetchone()[0]
                       for node in (src, dst) for table in ("variants", "crystal_conflicts"))
+        editions = dst.db.execute("SELECT count(*) FROM crystal_alternatives").fetchone()[0]
         ok = (src.manifest() == dst.manifest() and not blocked and not result["pending"]
-              and initial == writes and initial == sum(counts.values()))
+              and initial == writes and initial + editions == sum(counts.values()))
         return dict(start=src.start, scan_seconds=round(elapsed, 2), records=counts,
-                    simulated_writes=initial, replay=writes-initial, conflicts=blocked, ok=ok)
+                    simulated_writes=initial, mesh_only_editions=editions,
+                    replay=writes-initial, conflicts=blocked, ok=ok)
 
 
 if __name__ == "__main__":

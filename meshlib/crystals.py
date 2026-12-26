@@ -39,18 +39,22 @@ def receive(api, rows):
     known = {sources(row) for row in current.values()}
     pending = []
     blocked = []
+    alternatives = []
     for row in rows:
         ident = row["id"]
         if current.get(ident) == row:
             continue
         group = sources(row)
-        if ident in current or group in known:
+        if ident in current:
             blocked.append(row)
+            continue
+        if group in known:
+            alternatives.append(row)
             continue
         known.add(group)
         pending.append(row)
     if not pending:
-        return blocked
+        return blocked, alternatives
     export = dict(version="0.9.40", sessions=[], observations={}, memories=[],
                   summaries=[], crystals=pending)
     result = api(LOCAL, "import", dict(strategy="skip", exportData=export))
@@ -59,4 +63,4 @@ def receive(api, rows):
     actual = snapshot(api)
     if any(actual.get(row["id"]) != row for row in pending):
         raise Failure("crystal readback mismatch")
-    return blocked
+    return blocked, alternatives
