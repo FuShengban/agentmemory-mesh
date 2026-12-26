@@ -1,4 +1,7 @@
 import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import sqlite3
 from contextlib import contextmanager, closing
 from datetime import datetime, timezone
@@ -61,8 +64,13 @@ def prepare(peers):
     for peer in peers:
         endpoint(peer)
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    with CONFIG.open("x", encoding="utf-8") as out:
+    with NamedTemporaryFile("w", dir=ROOT, delete=False, encoding="utf-8") as out:
+        tmp = Path(out.name)
         json.dump({url: {"pull": pos[0]} for url, pos in peers.items()}, out, indent=2)
+    try:
+        os.link(tmp, CONFIG)  # Atomic publish; never replace an existing configuration.
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def jobs():
@@ -82,3 +90,36 @@ def exclusive():
         except sqlite3.OperationalError:
             raise Failure("another instance active") from None
         yield
+
+@contextmanager
+def legacy_guard(bridge=None):
+    """Use the same mkdir + live PID protocol as the legacy Windows bridge."""
+    bridge = bridge or HOME / "bridge"
+    if not (bridge / "mesh_sync.py").exists():
+        yield
+        return
+    lock = bridge / "mesh_sync.lock"
+    pid = lock / "pid"
+    owner = str(os.getpid())
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise Failure("legacy mesh busy; wait for the current round") from None
+    try:
+        with pid.open("x", encoding="ascii") as f:
+            f.write(owner)
+        yield
+    finally:
+        if pid.exists() and pid.read_text("ascii") == owner:
+            pid.unlink()
+            lock.rmdir()
+
+
+def migration_sources():
+    from datetime import timedelta
+    peers = discover()
+    if not peers or not all(peers.values()):
+        raise Failure("incomplete legacy ledger")
+    # Replay a full hour across handover, including the old end-time checkpoint.
+    return {p: (stamp(datetime.fromisoformat(pos[0]) - timedelta(hours=1)), None, None)
+            for p, pos in peers.items()}
