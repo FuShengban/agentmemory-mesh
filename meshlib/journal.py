@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from threading import RLock
 
-from . import adapter, conflict, crystals
+from . import adapter, conflict, crystals, lifecycle
 from .transport import Failure, LOCAL, request
 from .state import stamp
 
@@ -20,7 +20,14 @@ def encode(data):
 
 
 def describe(scope, row):
-    if scope == "crystals":
+    if scope == "tombstones":
+        ident,ts = lifecycle.check_marker(row)
+        return conflict.digest([row["target"],ident]),ts,conflict.digest(row)
+    if scope == "lessons":
+        lifecycle.validate(row)
+        if row.get("deleted"):
+            raise Failure("soft deletion requires a tombstone")
+    elif scope == "crystals":
         crystals.sources(row)
     elif scope not in adapter.SCOPES:
         raise Failure("unknown collection")
@@ -85,11 +92,14 @@ def open_db(path, start):
 
 
 class Journal:
-    def __init__(self, path, api=request, retain=50000, start=START, *, scan_crystals=False):
-        self.scan_crystals = scan_crystals
+    def __init__(self, path, api=request, retain=50000, start=START, *, scan_crystals=False, history=False):
+        self.history = history
+        self.scan_crystals = scan_crystals or history
         self.start = cutoff(start)
         self.start_ms = round(datetime.fromisoformat(self.start).timestamp()*1000)
         self.db = open_db(path, self.start)
+        if history:
+            lifecycle.init(self.db)
         self.api = api
         self.retain = max(1, retain)
         self.lock = RLock()
@@ -113,6 +123,13 @@ class Journal:
         """A local disappearance is not permission to restore or propagate a delete."""
         key = conflict.digest([scope, ident])
         with self.writer, self.lock, self.db:
+            if self.history:
+                if self.db.execute("SELECT 1 FROM current_rows WHERE k=? AND scope='tombstones'",(key,)).fetchone():
+                    return
+                if self.db.execute("SELECT 1 FROM variants WHERE k=?",(key,)).fetchone():
+                    lifecycle.review(self,key,"local disappearance during conflict",{"id":ident})
+                    return
+                lifecycle.remember(self,key)
             self.db.execute("INSERT OR REPLACE INTO missing VALUES(?,?)", (key, time.time()))
             self.db.execute("DELETE FROM current_rows WHERE k=?", (key,))
             self.db.execute("DELETE FROM variants WHERE k=?", (key,))
@@ -141,6 +158,13 @@ class Journal:
         self.db.execute("DELETE FROM variants WHERE k=? AND local_hash<>?", (key, digest))
         if origin == LOCAL:
             self.db.execute("DELETE FROM missing WHERE k=?", (key,))
+            if self.history:
+                self.db.execute("DELETE FROM pending_delete WHERE k=?",(key,))
+        if self.history and scope=="memories":
+            self.db.execute("DELETE FROM replacements WHERE child=?",(key,))
+            self.db.executemany("INSERT OR IGNORE INTO replacements VALUES(?,?)",
+                ((conflict.digest(["memories",p]),key) for p in row.get("supersedes") or []
+                 if isinstance(p,str) and p!=row["id"]))
         self.roots.pop(key[:2], None)
         if scope == "crystals":
             self.db.execute("DELETE FROM crystal_conflicts WHERE k=? AND hash=?", (key, digest))
@@ -148,6 +172,8 @@ class Journal:
     def _select(self, page, origin, observed):
         accepted, ties = {}, []
         for scope, rows in page.items():
+            if scope=="tombstones" or (scope=="lessons" and not self.history):
+                raise Failure("lifecycle protocol required")
             for row in rows:
                 key, ts, digest = describe(scope, row)
                 if ts <= self.start_ms:
@@ -156,6 +182,14 @@ class Journal:
                     continue
                 if self.held(key, observed if origin == LOCAL else 0):
                     continue
+                if self.history and scope in ("memories","lessons"):
+                    if self.db.execute("SELECT 1 FROM delete_intent WHERE k=?",(key,)).fetchone():
+                        continue
+                    retired=self.db.execute("SELECT ts FROM current_rows WHERE k=? AND scope='tombstones'",(key,)).fetchone()
+                    if retired:
+                        if ts>=retired[0]:
+                            lifecycle.review(self,key,"edit after deletion",row)
+                        continue
                 prev = accepted.get(key)
                 prior = prev[1:3] if prev else self.db.execute(
                     "SELECT ts,hash FROM current_rows WHERE k=?", (key,)).fetchone()
@@ -212,7 +246,20 @@ class Journal:
         # Do not hold the SQLite transaction or block HTTP readers during the POST.
         with self.writer:
             with self.lock:
+                tombs = []
+                if self.history and "tombstones" in page:
+                    page = dict(page)
+                    tombs = page.pop("tombstones")
                 changes, ties = self._select(page, origin, time.time() if observed is None else observed)
+            rejected = 0
+            for event in tombs:
+                key,_,_ = describe("tombstones",event)
+                if key in changes:
+                    raise Failure("ambiguous deletion batch")
+                reason = lifecycle.erase(self,key,event,origin)
+                if reason:
+                    lifecycle.review(self,key,reason,event)
+                    rejected += 1
             blocked = []
             alternatives = []
             if origin != LOCAL and changes:
@@ -220,13 +267,27 @@ class Journal:
                 for scope, _, _, row in changes.values():
                     payload.setdefault(scope, []).append(row)
                 batch = payload.pop("crystals", [])
-                native = {k:v for k,v in changes.items() if v[0] != "crystals"}
+                lessons = payload.pop("lessons", [])
+                native = {k:v for k,v in changes.items() if v[0] in adapter.SCOPES}
                 count = adapter.receive(payload, self.api)
                 if count != len(native):
                     # A count alone cannot tell a lost reply from a newer local row.
                     self.verify(native)
                 if batch:
                     blocked, alternatives = crystals.receive(self.api, batch)
+                if lessons:
+                    with self.lock:
+                        previous = {}
+                        for row in lessons:
+                            prior=self.db.execute("SELECT body FROM current_rows WHERE k=?",
+                                (describe("lessons",row)[0],)).fetchone()
+                            if prior:
+                                previous[row["id"]]=json.loads(prior[0])
+                    for row in lifecycle.import_lessons(self.api,lessons,previous):
+                        key=describe("lessons",row)[0]
+                        lifecycle.review(self,key,"lesson conflict",row)
+                        del changes[key]
+                        rejected += 1
             with self.lock, self.db:
                 for row in blocked:
                     key, _, digest = describe("crystals", row)
@@ -256,7 +317,7 @@ class Journal:
                             k, _, h = describe(scope, row)
                             self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
                                 (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
-                unresolved = len(blocked)
+                unresolved = len(blocked)+rejected
                 for key, local, other, peer, row in ties:
                     if self._graph_tie(key, local, peer, row):
                         continue
@@ -268,7 +329,7 @@ class Journal:
                         (other, encode(row), key, local))
                 if checkpoint:
                     self._save(*checkpoint)
-            return len(changes), unresolved
+            return len(changes)+len(tombs), unresolved
 
     def verify(self, changes):
         earliest = min(v[1] for v in changes.values())
@@ -337,6 +398,21 @@ class Journal:
             page, nxt = adapter.export(self.api, LOCAL, since, cursor)
             if self.scan_crystals and not nxt:
                 page["crystals"] = list(crystals.snapshot(self.api).values())
+            if self.history and not nxt:
+                raw = lifecycle.lessons(self.api, bool(full))
+                page["lessons"] = [r for r in raw if not r.get("deleted")]
+                for row in raw:
+                    if row.get("deleted"):
+                        self.hold("lessons",row["id"])
+                if not full:
+                    live={conflict.digest(["lessons",r["id"]]) for r in page["lessons"]}
+                    with self.lock:
+                        absent=[json.loads(body) for key,body in self.db.execute(
+                            "SELECT k,body FROM current_rows WHERE scope='lessons' AND rev<=?",(initial,))
+                            if key not in live]
+                    for row in absent:
+                        if lifecycle.lookup(self.api,"lessons",row) is None:
+                            self.hold("lessons",row["id"])
             with self.writer:
                 if nxt:
                     with self.lock:
@@ -364,8 +440,16 @@ class Journal:
                                             ((k,) for k,g in aliases if g in groups))
                         # A vanished local record is no longer advertised. Never
                         # turn absence in a non-snapshot scan into a remote DELETE.
+                        if self.history:
+                            self.db.execute("""INSERT OR IGNORE INTO review
+                                SELECT k,'local disappearance during conflict',body FROM current_rows
+                                WHERE k IN (SELECT k FROM variants) AND rev<=?
+                                AND k NOT IN (SELECT k FROM scanned_keys)""",(initial,))
+                            self.db.execute("""INSERT OR IGNORE INTO pending_delete SELECT k,body FROM current_rows
+                                WHERE scope IN ('memories','lessons') AND rev<=?
+                                AND k NOT IN (SELECT k FROM scanned_keys)""",(initial,))
                         self.db.execute("""INSERT OR REPLACE INTO missing SELECT k,? FROM current_rows
-                                        WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)""",
+                                        WHERE scope!='tombstones' AND rev<=? AND k NOT IN (SELECT k FROM scanned_keys)""",
                                         (time.time(), initial))
                         self.db.execute("DELETE FROM current_rows WHERE k IN (SELECT k FROM missing)")
                         self.db.execute("DELETE FROM crystal_alternatives WHERE k IN (SELECT k FROM missing)")

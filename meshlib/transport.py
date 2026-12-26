@@ -82,7 +82,8 @@ class Reply(dict):
 
 
 def request(base, route, data=None):
-    native = route == "import" or route.startswith("crystals?")
+    native = (route in ("import","forget","lessons/get","lessons/delete") or
+              route.startswith(("crystals?", "lessons?", "audit?", "memories/", "export?collections=")))
     if native and base != LOCAL:
         raise Failure("local API only")
     path = route if route == "health" or native else "mesh/" + route

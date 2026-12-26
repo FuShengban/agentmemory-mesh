@@ -25,3 +25,6 @@
 !test_restore_check.py
 !handover.py
 !test_handover.py
+!meshlib/lifecycle.py
+!test_lifecycle.py
+!upgrade_history.py

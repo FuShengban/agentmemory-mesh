@@ -8,6 +8,13 @@ from .adapter import portable
 from .transport import Failure, LOCAL
 
 WIRE = 3
+HISTORY_WIRE = 4
+
+
+def protocol(j):
+    return HISTORY_WIRE if j.history else WIRE
+
+
 HEX = re.compile("[a-f0-9]{64}")
 BUDGET = MAX_BYTES - 2048
 
@@ -31,9 +38,9 @@ def serve(j, message):
         epoch, head, floor, scanned, _ = j.meta()
         if not scanned:
             raise Failure("source still indexing")
-        check(message["v"] == WIRE and message.get("start") == j.start)
+        check(message["v"] == protocol(j) and message.get("start") == j.start)
         op = message["op"]
-        reply = dict(v=WIRE, start=j.start, epoch=epoch, head=head, floor=floor)
+        reply = dict(v=protocol(j), start=j.start, epoch=epoch, head=head, floor=floor)
         if op == "head":
             return reply
         check(message["epoch"] == epoch)
@@ -44,11 +51,20 @@ def serve(j, message):
                 for _,at,outcome in rows)
             reply["blocked"] = sum(j.db.execute("SELECT COUNT(*) FROM "+name).fetchone()[0]
                                    for name in ("variants","crystal_conflicts","missing"))
+            if j.history:
+                reply["blocked"] += j.db.execute("SELECT count(*) FROM review").fetchone()[0]
             reply["digest"] = fingerprint(j.manifest())
             proof = j.db.execute("SELECT at,outcome FROM health WHERE name='verified'").fetchone()
             reply["verified"] = bool(proof and 0 <= time.time()-proof[0] < 900 and proof[1] == reply["digest"])
             return reply
-        if op == "manifest":
+        if op=="replacement" and j.history:
+            key=message["key"]
+            check(valid_key(key))
+            rows=j.db.execute("""SELECT c.body FROM replacements r JOIN current_rows c ON c.k=r.child
+                 WHERE r.parent=? AND c.scope='memories' AND json_extract(CAST(c.body AS TEXT),'$.isLatest') IS NOT 0
+                 LIMIT 2""",(key,)).fetchall()
+            reply["child"] = json.loads(rows[0][0]) if len(rows)==1 else None
+        elif op == "manifest":
             reply["roots"] = j.manifest()
         elif op == "index":
             buckets, after = message["buckets"], message["after"]
@@ -91,7 +107,7 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
     with j.lock:
         for key, ts, h in entries:
             check(valid_key(key) and type(ts) is int and ts > j.start_ms and valid_key(h))
-            if j.held(key, 0):
+            if j.held(key, 0) and not j.history:
                 continue
             found = j.db.execute("SELECT ts,hash,scope FROM current_rows WHERE k=?", (key,)).fetchone()
             if found and h != found[1] and j.db.execute(
@@ -101,7 +117,8 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
                     j.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
                                  (key, found[1], h, peer))
                 continue
-            if not found or (h != found[1] and (ts >= found[0] or found[2] in ("relations", "crystals"))):
+            if not found or (h != found[1] and (ts >= found[0] or found[2] in ("relations", "crystals")
+                                                or j.history and found[2] in ("memories","lessons"))):
                 wanted[key] = (ts, h)
     if not wanted and checkpoint:
         j.save(*checkpoint)
@@ -116,6 +133,13 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
         for k, (scope, row) in zip(keys, rows):
             key, ts, h = describe(scope, row)
             check(key == k and wanted.pop(key) == (ts, h))
+            if j.history and scope=="memories" and row.get("isLatest") is False:
+                from . import lifecycle
+                child = call("replacement",key=k)["child"]
+                if not lifecycle.publish_first(j,peer,row,child):
+                    lifecycle.review(j,k,"unconfirmed replacement",row)
+                    conflicts += 1
+                    continue
             page.setdefault(scope, []).append(row)
         n, c = j.ingest(page, peer, checkpoint if not wanted else None)
         sent += n
@@ -165,16 +189,17 @@ def repair(j, peer, call, stop=None):
 def pull(j, peer, remote, *, audit=False, stop=None, pages=16):
     """One worker per source. Bound each tick so a large backlog cannot starve checks."""
     check(peer != LOCAL)
-    info = remote({"v": WIRE, "op": "head", "start": j.start})
+    wire = protocol(j)
+    info = remote({"v": wire, "op": "head", "start": j.start})
     epoch, target, floor = info["epoch"], info["head"], info["floor"]
-    check(info["v"] == WIRE and info.get("start") == j.start and re.fullmatch("[0-9a-f]{32}", epoch) and
+    check(info["v"] == wire and info.get("start") == j.start and re.fullmatch("[0-9a-f]{32}", epoch) and
           integer(target) and integer(floor) and floor <= target)
     if epoch == j.meta()[0]:
         raise Failure("self or cloned source")
 
     def call(op, **params):
-        reply = remote(dict(v=WIRE, start=j.start, op=op, epoch=epoch, **params))
-        check(reply["v"] == WIRE and reply.get("start") == j.start and reply["epoch"] == epoch and
+        reply = remote(dict(v=wire, start=j.start, op=op, epoch=epoch, **params))
+        check(reply["v"] == wire and reply.get("start") == j.start and reply["epoch"] == epoch and
               integer(reply["head"]) and reply["head"] >= target)
         return reply
 
