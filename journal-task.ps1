@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('plan','install','remove')] [string]$Action,
     [string]$StartAfter,
     [string]$PythonPath,
-    [switch]$LoginOnly
+    [switch]$LoginOnly,
+    [switch]$Staged
 )
 $ErrorActionPreference = 'Stop'
 $name = 'AgentMemoryMeshJournal'
@@ -34,7 +35,9 @@ if ($StartAfter -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$') {
 }
 $date = [datetime]::ParseExact($StartAfter,$format,[cultureinfo]::InvariantCulture)
 if ($date.Year -lt 1970 -or $StartAfter -eq '1970-01-01T00:00:00.000Z') { throw 'Invalid handover' }
-$job = New-ScheduledTaskAction -Execute $pythonw -Argument ($prefix + $StartAfter) -WorkingDirectory $PSScriptRoot
+$argLine = $prefix + $StartAfter
+if ($Staged) { $argLine += ' --staged' }
+$job = New-ScheduledTaskAction -Execute $pythonw -Argument $argLine -WorkingDirectory $PSScriptRoot
 $triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $identity.Name)
 $logon = 'Interactive'
 if (!$LoginOnly) {
@@ -45,6 +48,8 @@ $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType $logon
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 2)
 $definition = New-ScheduledTask -Action $job -Trigger $triggers -Principal $principal -Settings $settings
 if ($Action -eq 'plan') { return $definition }
-& $python -B -E -s $entry --start-after $StartAfter --check
+$extra = @()
+if ($Staged) { $extra += '--staged' }
+& $python -B -E -s $entry --start-after $StartAfter --check @extra
 if ($LASTEXITCODE -ne 0) { throw 'Journal preflight failed.' }
 Register-ScheduledTask -TaskName $name -TaskPath '\' -InputObject $definition

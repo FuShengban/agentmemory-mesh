@@ -37,6 +37,17 @@ def serve(j, message):
         if op == "head":
             return reply
         check(message["epoch"] == epoch)
+        if op == "acceptance":
+            rows = j.db.execute("SELECT name,at,outcome FROM health WHERE name LIKE 'https://%'").fetchall()
+            reply["healthy"] = len(rows) == 3 and all(
+                0 <= time.time()-at <= 120 and re.fullmatch(r"seq=\d+ pending=0 conflicts=0", outcome)
+                for _,at,outcome in rows)
+            reply["blocked"] = sum(j.db.execute("SELECT COUNT(*) FROM "+name).fetchone()[0]
+                                   for name in ("variants","crystal_conflicts","missing"))
+            reply["digest"] = fingerprint(j.manifest())
+            proof = j.db.execute("SELECT at,outcome FROM health WHERE name='verified'").fetchone()
+            reply["verified"] = bool(proof and 0 <= time.time()-proof[0] < 900 and proof[1] == reply["digest"])
+            return reply
         if op == "manifest":
             reply["roots"] = j.manifest()
         elif op == "index":

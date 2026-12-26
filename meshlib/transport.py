@@ -17,6 +17,8 @@ from contextlib import contextmanager
 
 HOME = Path.home() / ".agentmemory"
 ROOT = Path.home() / ".agentmemory-mesh"
+if (ROOT / "live" / "active").is_file():
+    ROOT = ROOT / "live"
 LOCAL = "http://127.0.0.1:3111"
 
 

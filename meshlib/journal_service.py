@@ -17,7 +17,7 @@ DATABASE = state.ROOT / "journal.sqlite"
 
 
 @contextmanager
-def listener(store, token, port=43119, ready=None):
+def listener(store, token, port=43119, ready=None, *, staging=None):
     if not token or len(token) < 32 or not token.isascii() or not token.isalnum():
         raise Failure("expected separate alphanumeric journal token of at least 32 characters")
     auth = ("Bearer " + token).encode()
@@ -45,7 +45,12 @@ def listener(store, token, port=43119, ready=None):
                     self.send_error(413)
                     return
                 msg = json.loads(self.rfile.read(length))
-                payload = journal.encode(replica.serve(store, msg))
+                if staging is not None:
+                    if msg != {"op":"stage"}:
+                        raise Failure("staging only")
+                    payload = journal.encode(staging())
+                else:
+                    payload = journal.encode(replica.serve(store, msg))
             except (ValueError, TypeError, KeyError, Failure, RecursionError):
                 self.send_error(409)
                 return

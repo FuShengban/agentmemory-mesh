@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from meshlib import journal, journal_service, state, transport
 
 
-def validate(start):
+def validate(start, *, staging=False):
     if journal.cutoff(start) != start or start == journal.START:
         raise transport.Failure("expected explicit UTC handover time")
     key = (state.ROOT / "journal.key").read_text("ascii").strip()
@@ -22,7 +22,7 @@ def validate(start):
         raise transport.Failure("expected three unique peers")
     for peer in peers:
         transport.endpoint(peer)
-    if (state.HOME / "bridge" / "mesh_sync.py").exists():
+    if not staging and (state.HOME / "bridge" / "mesh_sync.py").exists():
         raise transport.Failure("retire legacy driver before unattended operation")
     return key
 
@@ -31,9 +31,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--start-after", required=True)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--staged", action="store_true")
     args = parser.parse_args()
     try:
-        token = validate(args.start_after)
+        if args.staged and state.ROOT.name != "live":
+            if not args.check:
+                return 0
+            state.ROOT = state.ROOT / "live"
+        token = validate(args.start_after, staging=args.staged and args.check)
         if args.check:
             return 0
         return journal_service.run(start=args.start_after, token=token)
