@@ -11,7 +11,7 @@ from . import VERSION, state
 
 RUNTIME = {"meshlib/" + name + ".py" for name in (
             "__init__", "cli", "core", "transport", "adapter", "scheduler", "state",
-            "journal", "conflict", "daemon", "doctor", "dashboard", "updater")}
+            "journal", "replica", "conflict", "daemon", "doctor", "dashboard", "updater")}
 
 def version(value):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):

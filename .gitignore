@@ -6,3 +6,4 @@
 !meshlib/
 !meshlib/*.py
 !manage.ps1
+!test_journal.py
