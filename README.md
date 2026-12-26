@@ -49,6 +49,8 @@
 
 ### Windows 序号模式后台运行
 
+若 Python 不在 PATH，给计划任务脚本传入 `-PythonPath` 和本机实际的 python.exe 绝对路径。预览、安装和移除使用同一个路径。AgentMemory 本体仅登录后启动时，优先使用 `-LoginOnly`。开机触发器无法使尚未启动的 AgentMemory 提前提供服务。
+
 - 在固定项目目录中使用 `journal-task.ps1`。先运行 `.\journal-task.ps1 plan -StartAfter <UTC>` 预览任务。UTC 格式为 `yyyy-MM-ddTHH:mm:ss.fffZ`。预览不注册任务。
 - 正式启用前停用旧入口，将旧驱动移出运行路径，确认在途轮次结束。将三个已核对的对端写入用户私有目录 `~/.agentmemory-mesh/journal-peers.json`，同目录 `journal.key` 存放独立随机凭据。限制该目录的访问权限，不复用测试密钥或 AgentMemory 密钥。
 - `.\journal-task.ps1 install -StartAfter <UTC>` 注册当前用户的开机和登录触发器。使用 S4U，注册可能需要提升权限。依赖本机用户目录及本机网络服务，不使用网络共享或 EFS。受限账户可显式选择 `-LoginOnly`，仅登录后运行。注册不会立即启动。统一切换时才用 `Start-ScheduledTask -TaskName AgentMemoryMeshJournal` 启动。

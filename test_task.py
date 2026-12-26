@@ -114,8 +114,9 @@ class TaskTests(unittest.TestCase):
     def test_task_definition(self):
         script = """
         $ErrorActionPreference='Stop'
-        $t = & ./journal-task.ps1 plan -StartAfter '2026-12-26T07:00:00.000Z'
-        $l = & ./journal-task.ps1 plan -StartAfter '2026-12-26T07:00:00.000Z' -LoginOnly
+        $python = $env:MESH_TEST_PYTHON
+        $t = & ./journal-task.ps1 plan -PythonPath $python -StartAfter '2026-12-26T07:00:00.000Z'
+        $l = & ./journal-task.ps1 plan -PythonPath $python -StartAfter '2026-12-26T07:00:00.000Z' -LoginOnly
         if ($t.Triggers.Count -ne 2 -or $t.Triggers.CimClass.CimClassName -notcontains 'MSFT_TaskBootTrigger' -or
             $l.Triggers.Count -ne 1 -or $l.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or
             $t.Principal.LogonType -ne 'S4U' -or $l.Principal.LogonType -ne 'Interactive' -or
@@ -126,5 +127,7 @@ class TaskTests(unittest.TestCase):
             $t.Actions[0].Arguments -ne ('-B -E -s "' + (Resolve-Path ./journal_task.py).Path +
               '" --start-after 2026-12-26T07:00:00.000Z')) { throw 'unexpected task' }
         """
+        import os
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                       env=dict(os.environ, MESH_TEST_PYTHON=sys.executable),
                        cwd=HERE, timeout=40, creationflags=subprocess.CREATE_NO_WINDOW, check=True)

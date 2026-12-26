@@ -1,12 +1,18 @@
 param(
     [Parameter(Mandatory)][ValidateSet('plan','install','remove')] [string]$Action,
     [string]$StartAfter,
+    [string]$PythonPath,
     [switch]$LoginOnly
 )
 $ErrorActionPreference = 'Stop'
 $name = 'AgentMemoryMeshJournal'
 $entry = Join-Path $PSScriptRoot 'journal_task.py'
-$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+if ($PythonPath) {
+    $python = (Get-Item -LiteralPath $PythonPath).FullName
+    if ((Split-Path $python -Leaf) -ine 'python.exe') { throw 'Expected python.exe.' }
+} else {
+    $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+}
 $pythonw = Join-Path (Split-Path $python) 'pythonw.exe'
 $prefix = '-B -E -s "' + $entry + '" --start-after '
 $format = 'yyyy-MM-ddTHH:mm:ss.fffZ'
