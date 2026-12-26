@@ -82,6 +82,13 @@ def apply_diff(j, peer, call, entries, checkpoint=None, stop=None):
             if j.held(key, 0):
                 continue
             found = j.db.execute("SELECT ts,hash,scope FROM current_rows WHERE k=?", (key,)).fetchone()
+            if found and h != found[1] and j.db.execute(
+                    "SELECT 1 FROM variants WHERE k=? AND local_hash=? AND other_hash=?",
+                    (key, found[1], h)).fetchone():
+                with j.db:
+                    j.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
+                                 (key, found[1], h, peer))
+                continue
             if not found or (h != found[1] and (ts >= found[0] or found[2] == "relations")):
                 wanted[key] = (ts, h)
     if not wanted and checkpoint:

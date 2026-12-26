@@ -41,6 +41,9 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS offsets(
             peer TEXT PRIMARY KEY, epoch TEXT, seq INTEGER, audited REAL, checked REAL);
         CREATE TABLE IF NOT EXISTS missing(k TEXT PRIMARY KEY, observed REAL);
+        CREATE TABLE IF NOT EXISTS variants(
+            k TEXT, local_hash TEXT, other_hash TEXT, body BLOB,
+            PRIMARY KEY(k,local_hash,other_hash));
         CREATE TABLE IF NOT EXISTS collisions(
             k TEXT, local_hash TEXT, other_hash TEXT, peer TEXT,
             PRIMARY KEY(k,local_hash,other_hash,peer));
@@ -85,6 +88,7 @@ class Journal:
         with self.writer, self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO missing VALUES(?,?)", (key, time.time()))
             self.db.execute("DELETE FROM current_rows WHERE k=?", (key,))
+            self.db.execute("DELETE FROM variants WHERE k=?", (key,))
             self.roots.pop(key[:2], None)
 
     def held(self, key, observed):
@@ -106,6 +110,7 @@ class Journal:
             self.db.execute("DELETE FROM changes WHERE seq<=?", (floor,))
         self.db.execute("INSERT OR REPLACE INTO current_rows VALUES(?,?,?,?,?,?,?)",
                         (key, scope, ts, digest, raw, rev, origin))
+        self.db.execute("DELETE FROM variants WHERE k=? AND local_hash<>?", (key, digest))
         if origin == LOCAL:
             self.db.execute("DELETE FROM missing WHERE k=?", (key,))
         self.roots.pop(key[:2], None)
@@ -124,7 +129,7 @@ class Journal:
                     if digest == prior[1]:
                         continue
                     if prior[0] == ts or scope == "relations":
-                        ties.append((key, prior[1], digest, origin))
+                        ties.append((key, prior[1], digest, origin, row))
                         continue
                     if ts < prior[0]:
                         continue
@@ -148,7 +153,12 @@ class Journal:
             with self.lock, self.db:
                 for k, args in changes.items():
                     self._put(k, *args, origin)
-                self.db.executemany("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)", ties)
+                for key, local, other, peer, row in ties:
+                    self.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
+                                    (key, local, other, peer))
+                    self.db.execute("""INSERT OR IGNORE INTO variants
+                        SELECT k,hash,?,? FROM current_rows WHERE k=? AND hash=?""",
+                        (other, encode(row), key, local))
                 if checkpoint:
                     self._save(*checkpoint)
             return len(changes), len(ties)
@@ -243,6 +253,7 @@ class Journal:
                                         WHERE rev<=? AND k NOT IN (SELECT k FROM scanned_keys)""",
                                         (time.time(), initial))
                         self.db.execute("DELETE FROM current_rows WHERE k IN (SELECT k FROM missing)")
+                        self.db.execute("DELETE FROM variants WHERE k IN (SELECT k FROM missing)")
                         self.roots.clear()
                         self.db.execute("DELETE FROM scanned_keys")
                         self.db.execute("UPDATE journal_meta SET complete=?", (time.time(),))

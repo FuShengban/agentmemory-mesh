@@ -297,6 +297,8 @@ def journal_trial(samples):
                        == len(expected) for j in nodes)
         caught_up = all(nodes[i].offset(f"fixture-{k}")[1] == nodes[k].meta()[1] for i,k in pairs)
         collisions = sum(j.db.execute("SELECT count(*) FROM collisions").fetchone()[0] for j in nodes)
+        unresolved = {k for j in nodes for k, in j.db.execute("SELECT DISTINCT k FROM variants")}
         return dict(nodes=len(nodes), directions=len(pairs), keys=len(expected), simulated_writes=initial,
+                    unresolved_keys=len(unresolved),
                     repeat_writes=sum(writes)-initial, conflicts=collisions,
-                    converged=complete and caught_up and not collisions and all(m == roots[0] for m in roots))
+                    converged=complete and caught_up and not unresolved and all(m == roots[0] for m in roots))

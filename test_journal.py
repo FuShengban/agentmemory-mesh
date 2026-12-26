@@ -492,7 +492,7 @@ os._exit(17)
         with patch.object(transport, "request", side_effect=AssertionError):
             report = doctor.journal_trial(samples)
             self.assertEqual(report, dict(nodes=4,directions=12,keys=5,simulated_writes=12,
-                                         repeat_writes=0,conflicts=0,converged=True))
+                                         repeat_writes=0,conflicts=0,unresolved_keys=0,converged=True))
             samples["b"][0]["memories"][-1]["text"] = "conflicting"
             self.assertFalse(doctor.journal_trial(samples)["converged"])
             self.assertEqual(doctor.conflict_summary(samples), {"memories/other":1})
@@ -512,3 +512,28 @@ os._exit(17)
         self.assertTrue(doctor.journal_trial(samples)["converged"])
         limited["sourceObservationIds"].reverse()
         self.assertFalse(doctor.journal_trial(samples)["converged"])
+
+    def test_quarantine_preserves_peer_and_does_not_download_twice(self):
+        self.publish("a", data(row(1, text="incoming")))
+        self.publish("b", data(row(1, text="kept")))
+        self.pull()
+        j = self.nodes["b"]
+        def request(msg):
+            self.assertNotEqual(msg["op"], "rows")
+            return replica.serve(self.nodes["a"],msg)
+        replica.pull(j, "a", request, audit=True)
+        local, other = j.db.execute("SELECT c.body,v.body FROM current_rows c JOIN variants v USING(k)").fetchone()
+        self.assertEqual([json.loads(b)["text"] for b in (local,other)], ["kept","incoming"])
+        self.assertEqual(self.apps["b"].posts, 0)
+        self.publish("a", data(row(1,2)))
+        self.pull()
+        self.assertFalse(j.db.execute("SELECT * FROM variants").fetchall())
+
+    def test_audit_exit_code_for_true_conflict(self):
+        import io
+        from meshlib import doctor
+        def get(node, route):
+            return dict({s:[] for s in adapter.SCOPES}, memories=[row(1,text=node)])
+        with patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(doctor.audit(["peer"], journal.START, get, trial=True), 3)
+        self.assertIn("'unresolved_keys': 1",output.getvalue())
