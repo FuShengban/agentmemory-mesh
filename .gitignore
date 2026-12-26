@@ -13,3 +13,5 @@
 !test_preflight.py
 !CUTOVER.md
 !.gitattributes
+!phase2.py
+!test_phase2.py
