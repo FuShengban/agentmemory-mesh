@@ -16,7 +16,7 @@ import sys
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from meshlib import adapter, journal, replica, transport
+from meshlib import adapter, journal, journal_service, replica, transport
 
 LOCAL = transport.LOCAL
 TOKEN = "fixture" * 6
@@ -100,6 +100,37 @@ class Suite(unittest.TestCase):
 
     def pull(self, dest="b", source="a", **kw):
         return replica.pull(self.nodes[dest], source, lambda m: replica.serve(self.nodes[source], m), **kw)
+
+    def test_http_four_nodes(self):
+        with ExitStack() as stack:
+            sockets = {k:stack.enter_context(journal_service.listener(j, TOKEN, 0))
+                       for k, j in self.nodes.items()}
+
+            def sync(pair):
+                dst, src = pair
+                with closing(http.client.HTTPConnection(*sockets[src], timeout=8)) as conn:
+                    return replica.pull(self.nodes[dst], src,
+                        lambda msg: journal_service.rpc(conn, TOKEN, msg))
+
+            pairs = [(d,s) for d in "abcd" for s in "abcd" if d != s]
+            with ThreadPoolExecutor(12) as pool:
+                list(pool.map(sync, pairs))
+                for n in "abcd":
+                    self.publish(n, data(*(row(n+str(i)) for i in range(80))))
+                list(pool.map(sync, [p for p in pairs if "d" not in p]))
+                self.assertEqual(len(self.apps["d"].records), 80)
+                for _ in range(3):
+                    list(pool.map(sync, pairs))
+                self.assertTrue(all(len(app.records) == 320 for app in self.apps.values()))
+                self.assertTrue(all(j.meta()[1] == 320 for j in self.nodes.values()))
+                for d, s in pairs:
+                    self.assertEqual(self.nodes[d].offset(s)[1], 320)
+                before = [(a.posts,a.exports) for a in self.apps.values()]
+                list(pool.map(sync, pairs))
+                self.assertEqual(before, [(a.posts,a.exports) for a in self.apps.values()])
+            with closing(http.client.HTTPConnection(*sockets["a"], timeout=5)) as conn:
+                with self.assertRaises(transport.Failure):
+                    journal_service.rpc(conn, "wrong", {"op":"head","v":1})
 
     def test_idle_one_probe(self):
         self.pull()
@@ -257,6 +288,27 @@ class Suite(unittest.TestCase):
         self.assertEqual(self.pull()["seq"], 1)
         self.assertEqual(j.meta()[1], 1)
 
+    def test_random_outages_10000_changes(self):
+        rng = random.Random(41)
+        for j in self.nodes.values():
+            j.retain = 1200
+        pairs = [(d,s) for d in "abcd" for s in "abcd" if d != s]
+        for turn in range(20):
+            for node in "abcd":
+                records = [row(node + str(n), turn+1) for n in rng.sample(range(500),125)]
+                self.publish(node, data(*records))
+            rng.shuffle(pairs)
+            for d,s in pairs[:6]:
+                self.pull(d,s,pages=2)
+        for _ in range(3):
+            for d,s in pairs:
+                self.pull(d,s)
+        for app in self.apps.values():
+            self.assertEqual(app.records, self.apps["a"].records)
+        for d,s in pairs:
+            self.assertEqual(self.nodes[d].offset(s)[1], self.nodes[s].meta()[1])
+            self.assertEqual(self.pull(d,s,audit=True)["received"], 0)
+
     def test_relay_only_transfers_metadata(self):
         self.pull()
         self.publish("a", data(row("x")))
@@ -291,6 +343,59 @@ class Suite(unittest.TestCase):
             replica.pull(self.nodes["b"],"a",remote)
         self.assertEqual(self.nodes["b"].offset("a")[1], 0)
         self.assertEqual(self.apps["b"].posts, 0)
+
+    def test_isolated_service_lifecycle(self):
+        remote = "https://one.test.ts.net"
+        self.publish("a", data(row("server")))
+        config = self.root / "journal-peers.json"
+        config.write_text(json.dumps([remote]))
+        pid, stop = self.root / "pid", self.root / "stop"
+        db = self.root / "service.sqlite"
+        app = Memory()
+        ended = threading.Event()
+
+        def stream(host):
+            self.assertEqual(host, LOCAL)
+            yield b"connected"
+            record = data(row("from-stream"))
+            app.write(record)
+            yield record
+            ended.wait(10)
+
+        with ExitStack() as stack:
+            addr = stack.enter_context(journal_service.listener(self.nodes["a"], TOKEN, 0))
+            for obj, attr, value in [(state,"HOME",self.root), (state,"ROOT",self.root),
+                                     (daemon,"PID",pid), (daemon,"STOP",stop),
+                                     (journal_service,"DATABASE",db), (transport,"events",stream),
+                                     (transport,"secret",lambda: "unused"),
+                                     (transport,"Tailnet",lambda *args, **kw:
+                                      http.client.HTTPConnection(*addr, timeout=5))]:
+                stack.enter_context(patch.object(obj,attr,value))
+            stack.enter_context(patch.dict(os.environ, MESH_JOURNAL_TOKEN=TOKEN))
+            with ThreadPoolExecutor(1) as pool:
+                for cycle in (1,2):
+                    if cycle == 2:
+                        self.publish("a", data(row("offline")))
+                    ended.clear()
+                    future = pool.submit(journal_service.run, port=0, api=app)
+                    try:
+                        until = time.monotonic() + 8
+                        while len(app.records) < cycle+1 and time.monotonic() < until and not future.done():
+                            time.sleep(0.02)
+                        self.assertTrue(pid.exists())
+                        self.assertEqual(len(app.records),cycle+1)
+                        daemon.halt()
+                    finally:
+                        stop.touch()
+                        ended.set()
+                    self.assertEqual(future.result(timeout=8),0)
+                    self.assertFalse(pid.exists())
+                    self.assertFalse(stop.exists())
+                    self.assertEqual(app.posts,cycle)
+        with closing(journal.Journal(db, app)) as j:
+            self.assertEqual(j.offset(remote)[1], 2)
+            self.assertEqual(j.meta()[1], 3)
+            self.assertEqual(j.db.execute("pragma integrity_check").fetchone()[0], "ok")
 
     def test_retained_rows_and_repeated_restart(self):
         j = self.nodes["a"]
