@@ -641,3 +641,44 @@ os._exit(17)
                 other.ingest(data(row(1),row(2,2)))
                 self.assertEqual(replica.pull(j,"a",lambda m:replica.serve(other,m))["received"],1)
                 self.assertEqual(len(app.records),1)
+
+    def test_clean_window_ignores_all_legacy_history_and_offline_replay(self):
+        with ExitStack() as stack:
+            nodes = {}
+            apps = {}
+            for name in "abcd":
+                app = apps[name] = Memory()
+                app.write(data(row("legacy-"+name,1), *(row(name+str(i),1) for i in range(100))))
+                j = nodes[name] = stack.enter_context(closing(
+                    journal.Journal(self.root / ("clean"+name),app,start=row(0,2)["updatedAt"],retain=150)))
+                j.scan_page(True)
+                self.assertEqual(j.meta()[1],0)
+            def pull(d,s):
+                return replica.pull(nodes[d],s,lambda msg:replica.serve(nodes[s],msg))
+            pairs = [(d,s) for s in nodes for d in nodes if s!=d]
+            for d,s in pairs:
+                pull(d,s)
+            for name in nodes:
+                new = data(*(row(name+str(i),3) for i in range(250)))
+                apps[name].write(new)
+                nodes[name].ingest(new)
+            for d,s in pairs:
+                if "d" not in (d,s):
+                    pull(d,s)
+            self.assertEqual(nodes["d"].meta()[1],250)
+            for _ in range(2):
+                for d,s in pairs:
+                    pull(d,s)
+            for name,j in nodes.items():
+                self.assertEqual(j.meta()[1],1000)
+                self.assertEqual(j.manifest(),nodes["a"].manifest())
+                self.assertEqual(len(apps[name].records),1001)
+                self.assertEqual(sum(v[3]["id"].startswith("legacy-") for v in apps[name].records.values()),1)
+            self.assertTrue(all(pull(d,s)["received"]==0 for d,s in pairs))
+
+    def test_registry_without_old_ledger(self):
+        (self.root / "bridge").mkdir()
+        (self.root / "bridge" / "mesh_state.json").write_text("not a ledger")
+        with patch.object(state,"HOME",self.root),patch.object(state,"request",
+                return_value={"peers":[{"name":"n","url":"https://a.test.ts.net/"}]}):
+            self.assertEqual(state.registered(),{"https://a.test.ts.net":"n"})

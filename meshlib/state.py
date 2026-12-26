@@ -44,17 +44,22 @@ def connect(path):
     return db
 
 
+def registered():
+    """Obtain peer addresses from AgentMemory with no dependency on bridge files."""
+    peers = {}
+    for item in request(LOCAL, "peers")["peers"]:
+        url = item["url"].rstrip("/")
+        if url in peers:
+            raise Failure("duplicate peer")
+        peers[url] = item["name"]
+    return peers
+
+
 def discover():
     legacy = HOME / "bridge" / "mesh_state.json"
     state = json.loads(legacy.read_text("utf-8-sig")) if legacy.exists() else {}
-    result = {}
-    for item in request(LOCAL, "peers")["peers"]:
-        url = item["url"].rstrip("/")
-        name = item["name"]
-        if url in result:
-            raise Failure("duplicate peer")
-        result[url] = baseline(state[name]) if name in state else None
-    return result
+    return {url: baseline(state[name]) if name in state else None
+            for url,name in registered().items()}
 
 
 

@@ -126,7 +126,7 @@ def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
     if len(snapshots) != len(nodes):
         return 2
     if trial:
-        trial_result = journal_trial(samples)
+        trial_result = journal_trial(samples, state.stamp(state.datetime.fromisoformat(since)))
         print("in-memory journal trial", trial_result)
         differences = conflict_summary(samples)
         if differences:
@@ -247,7 +247,7 @@ def profile(since):
               f"index_ms={(indexed-start)*1000:.2f} dedup_ms={(repeated-indexed)*1000:.2f}")
 
 
-def journal_trial(samples):
+def journal_trial(samples, start="1970-01-01T00:00:00.000Z"):
     """No listener or real receive API. Replay a delayed node against isolated replicas."""
     from contextlib import ExitStack
     from .journal import Journal
@@ -264,7 +264,7 @@ def journal_trial(samples):
     with ExitStack() as stack:
         nodes = []
         for _ in samples:
-            j = stack.enter_context(closing(Journal(":memory:", api=receive)))
+            j = stack.enter_context(closing(Journal(":memory:", api=receive, start=start)))
             with j.db:
                 j.db.execute("UPDATE journal_meta SET scanned='isolated', complete=1")
             nodes.append(j)

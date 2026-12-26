@@ -16,7 +16,9 @@ def main():
     audit.add_argument("--since", required=True)
     audit.add_argument("--rehearse", action="store_true")
     audit.add_argument("--journal-trial", action="store_true")
-    audit.add_argument("--legacy", action="store_true")
+    source = audit.add_mutually_exclusive_group()
+    source.add_argument("--legacy", action="store_true")
+    source.add_argument("--registered-pin")
     commands.add_parser("compare").add_argument("--since", required=True)
     commands.add_parser("pack").add_argument("archive", type=Path)
     for name in ("verify", "upgrade"):
@@ -45,7 +47,13 @@ def main():
     elif mode == "profile":
         doctor.profile(args.since)
     elif mode == "audit":
-        peers = state.migration_sources() if args.legacy else dict(state.jobs())
+        if args.registered_pin:
+            from .conflict import digest
+            peers = state.registered()
+            if not peers or digest(sorted(peers)) != args.registered_pin:
+                raise state.Failure("unrecognized registered peers")
+        else:
+            peers = state.migration_sources() if args.legacy else dict(state.jobs())
         return doctor.audit(peers, args.since, rehearse=args.rehearse, trial=args.journal_trial)
     elif mode == "compare":
         return doctor.compare(args.since)
