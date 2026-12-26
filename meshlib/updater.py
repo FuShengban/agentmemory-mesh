@@ -9,6 +9,10 @@ import zipfile
 from . import VERSION, state
 
 
+RUNTIME = {"meshlib/" + name + ".py" for name in (
+            "__init__", "cli", "core", "transport", "adapter", "scheduler", "state",
+            "conflict", "daemon", "doctor", "dashboard", "updater")}
+
 def version(value):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
         raise state.Failure("invalid version")
@@ -28,9 +32,7 @@ def release(path, expected, install=False, root=state.ROOT):
         raise state.Failure("release checksum mismatch")
     with zipfile.ZipFile(BytesIO(data)) as archive:
         names = archive.namelist()
-        required = {"meshlib/" + name + ".py" for name in (
-            "__init__", "cli", "core", "transport", "adapter", "scheduler", "state",
-            "conflict", "daemon", "doctor", "dashboard", "updater")}
+        required = RUNTIME
         if set(names) != required or len(names) != len(required) or sum(
                 m.file_size for m in archive.infolist()) > 4_000_000:
             raise state.Failure("invalid release contents")
@@ -69,3 +71,12 @@ def rollback(root=state.ROOT):
                           or not (root / "releases" / old / "meshlib/cli.py").exists()):
         raise state.Failure("previous release missing")
     activate(root, old, pointer["active"])
+
+
+def pack(output):
+    """Build an upgrade archive with exactly the supported runtime files."""
+    root = Path(__file__).parent
+    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in sorted(RUNTIME):
+            archive.write(root / Path(name).name, name)
+    return sha256(output.read_bytes()).hexdigest()
