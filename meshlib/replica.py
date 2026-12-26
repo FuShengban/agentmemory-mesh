@@ -4,6 +4,7 @@ import re
 import time
 from .journal import PAGE, MAX_BYTES, describe
 from .conflict import digest as fingerprint
+from .adapter import portable
 from .transport import Failure, LOCAL
 
 WIRE = 1
@@ -58,7 +59,7 @@ def serve(j, message):
                 size += len(value[1]) + 128
                 if size > BUDGET:
                     break
-                rows.append([value[0], json.loads(value[1])])
+                rows.append([value[0], portable(value[0], json.loads(value[1]))])
             reply["rows"] = rows
         elif op == "changes":
             after = message["after"]

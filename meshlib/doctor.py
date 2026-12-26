@@ -132,6 +132,7 @@ def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
         if differences:
             print("raw differences at equal versions", differences)
             print("differences after 0.9.40 storage rules", conflict_summary(samples, stored=True))
+            print("portable field differences", conflict_summary(samples, stored=True, portable=True))
     if rehearse:
         simulate(samples, since)
         if snapshots[LOCAL]:
@@ -151,13 +152,13 @@ def audit(peers, since, api=request, limit=20, rehearse=False, trial=False):
     return int(mismatch)
 
 
-def conflict_summary(samples, stored=False):
+def conflict_summary(samples, stored=False, portable=False):
     """Only counts and known schema field names; never expose keys, custom names or values."""
     from collections import Counter
     from .journal import describe
     allowed = set("id createdAt updatedAt sourceId targetId type weight confidence metadata properties "
                   "accessCount lastAccessedAt strength importance content tags title status project "
-                  "sourceObservationIds lastUsedAt stale version isLatest sourceMemoryIds".split())
+                  "crystallizedInto sketchId description priority assignedTo result createdBy parentId sourceObservationIds lastUsedAt stale version isLatest sourceMemoryIds".split())
     seen, diffs = {}, {}
     for pages in samples.values():
         for page in pages:
@@ -165,6 +166,8 @@ def conflict_summary(samples, stored=False):
                 for record in page[scope]:
                     if stored:
                         record = adapter.stored_form(scope, record)
+                    if portable:
+                        record = adapter.portable(scope, record)
                     key, stamp, _ = describe(scope, record)
                     token = (scope, key, None if scope == "relations" else stamp)
                     before = seen.setdefault(token, record)

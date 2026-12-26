@@ -1,4 +1,5 @@
 """AgentMemory mesh wire formats. Reject ambiguous success responses."""
+import re
 from datetime import datetime
 from urllib.parse import urlencode
 from .transport import LOCAL, Failure
@@ -110,3 +111,13 @@ def edge_extension(short, long):
         return json.dumps({k:v for k,v in row.items() if k != field},
                           sort_keys=True, separators=(",", ":"), allow_nan=False)
     return other(short) == other(long)
+
+
+def portable(scope, row):
+    """0.9.40 creates machine-local crystal objects outside the seven mesh scopes."""
+    if scope == "actions" and "crystallizedInto" in row:
+        ref = row["crystallizedInto"]
+        if not isinstance(ref, str) or not re.fullmatch(r"crys_[a-z0-9]+_[0-9a-f]{12}", ref):
+            raise Failure("unrecognized crystal reference")
+        return {k:v for k,v in row.items() if k != "crystallizedInto"}
+    return row

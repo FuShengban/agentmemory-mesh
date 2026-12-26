@@ -581,3 +581,29 @@ os._exit(17)
         self.publish("b",dict(graphEdges=[self.edge(["b","c"])]))
         self.assertEqual(self.pull()["conflicts"],1)
         self.assertEqual(self.apps["b"].posts,0)
+
+    def test_crystal_reference_is_local(self):
+        ref = "crys_abcdef12_123456abcdef"
+        other = "crys_abcdef12_fedcba654321"
+        base = row("action")
+        self.publish("a", {"actions":[dict(base,crystallizedInto=ref)]})
+        self.publish("b", {"actions":[dict(base,crystallizedInto=other)]})
+        self.assertEqual(self.pull()["conflicts"],0)
+        self.assertEqual(self.apps["b"].posts,0)
+        self.assertEqual(self.pull("c","a")["received"],1)
+        self.assertNotIn("crystallizedInto", next(iter(self.apps["c"].records.values()))[-1])
+        self.publish("a", {"actions":[dict(row("action",2),crystallizedInto=ref)]})
+        self.assertEqual(self.pull()["received"],1)
+        self.assertEqual(next(iter(self.apps["b"].records.values()))[-1]["crystallizedInto"],other)
+        self.assertEqual(self.nodes["a"].manifest(),self.nodes["b"].manifest())
+
+    def test_crystallization_does_not_emit_or_hide_content_changes(self):
+        ref = "crys_abcdefgh_123456789abc"
+        j = self.nodes["a"]
+        j.ingest({"actions":[row(1)]})
+        j.ingest({"actions":[dict(row(1),crystallizedInto=ref)]})
+        self.assertEqual(j.meta()[1],1)
+        self.assertIn(ref, j.db.execute("SELECT body FROM current_rows").fetchone()[0].decode())
+        self.assertEqual(j.ingest({"actions":[row(1,text="changed")]}, "b"), (0,1))
+        with self.assertRaises(transport.Failure):
+            j.ingest({"actions":[dict(row(2),crystallizedInto="unknown")]})

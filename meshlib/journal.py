@@ -23,7 +23,7 @@ def describe(scope, row):
     if scope not in adapter.SCOPES:
         raise Failure("unknown collection")
     ident, ts = adapter.identity(scope, row)
-    return conflict.digest([scope, ident]), ts, conflict.digest(adapter.stored_form(scope, row))
+    return conflict.digest([scope, ident]), ts, conflict.digest(adapter.portable(scope, adapter.stored_form(scope, row)))
 
 
 def open_db(path):
@@ -136,6 +136,12 @@ class Journal:
                         continue
                     if ts < prior[0]:
                         continue
+                if scope == "actions" and origin != LOCAL:
+                    row = adapter.portable(scope, row)
+                    native = self.db.execute("SELECT body FROM current_rows WHERE k=?", (key,)).fetchone()
+                    ref = json.loads(native[0]).get("crystallizedInto") if native else None
+                    if ref:
+                        row = dict(row, crystallizedInto=ref)
                 accepted[key] = (scope, ts, digest, row)
         return accepted, ties
 
@@ -185,6 +191,13 @@ class Journal:
                     if args[0] == "graphEdges":
                         self.db.execute("DELETE FROM native_edges WHERE k=?", (k,))
                 if origin == LOCAL:
+                    # Crystallization can update only the local pointer without
+                    # changing updatedAt. Refresh it without issuing a new sequence.
+                    for action in page.get("actions", []):
+                        k, _, h = describe("actions", action)
+                        if k not in changes:
+                            self.db.execute("UPDATE current_rows SET body=? WHERE k=? AND hash=? AND body<>?",
+                                            (encode(action), k, h, encode(action)))
                     for edge in page.get("graphEdges", []):
                         k, _, h = describe("graphEdges", edge)
                         self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
