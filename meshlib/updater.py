@@ -39,7 +39,7 @@ def release(path, expected, install=False, root=state.ROOT):
         files = {name: archive.read(name) for name in names}
     for name, source in files.items():
         compile(source, name, "exec")
-    match = re.search(rb'^VERSION = "([0-9.]+)"$', files["meshlib/__init__.py"], re.M)
+    match = re.search(rb'^VERSION = "([0-9.]+)"\r?$', files["meshlib/__init__.py"], re.M)
     if not match:
         raise state.Failure("missing version")
     target = match[1].decode()

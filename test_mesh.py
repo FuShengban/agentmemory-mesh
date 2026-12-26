@@ -184,7 +184,7 @@ class Tests(unittest.TestCase):
         archive = self.root / "release.zip"
         with zipfile.ZipFile(archive, "w") as z:
             for file in Path("meshlib").glob("*.py"):
-                z.writestr(file.as_posix(), file.read_bytes().replace(b'VERSION = "0.0.2"', b'VERSION = "0.0.3"'))
+                z.writestr(file.as_posix(), file.read_bytes().replace(b'VERSION = "0.0.2"', b'VERSION = "0.0.3"\r'))
         with self.assertRaises(transport.Failure):
             updater.release(archive, "wrong", True, self.root)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
