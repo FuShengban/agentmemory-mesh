@@ -8,6 +8,7 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="mode")
     commands.add_parser("journal-run").add_argument("--start-after", required=True)
+    commands.add_parser("journal-compare")
     for name in ("journal-status", "check", "prepare", "once", "run", "stop", "status", "rollback"):
         commands.add_parser(name)
     commands.add_parser("doctor").add_argument("--remote", action="store_true")
@@ -29,8 +30,10 @@ def main():
     mode = args.mode
     if mode in (None, "check", "doctor"):
         return doctor.check(getattr(args, "remote", False))
-    if mode in ("journal-run", "journal-status"):
+    if mode in ("journal-run", "journal-status", "journal-compare"):
         from . import journal_service
+        if mode == "journal-compare":
+            return journal_service.compare_history()
         if mode == "journal-run":
             return journal_service.run(start=args.start_after)
         journal_service.show()

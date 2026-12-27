@@ -100,6 +100,8 @@ class Journal:
         self.db = open_db(path, self.start)
         if history:
             lifecycle.init(self.db)
+            self.db.execute("""CREATE TABLE IF NOT EXISTS reconciled(
+                k TEXT, hash TEXT, body BLOB, PRIMARY KEY(k,hash))""")
         self.api = api
         self.retain = max(1, retain)
         self.lock = RLock()
@@ -210,7 +212,38 @@ class Journal:
                 accepted[key] = (scope, ts, digest, row)
         return accepted, ties
 
-    def _graph_tie(self, key, prior, peer, incoming):
+    def reconcile(self):
+        """Replay old ties under the single writer before starting history workers."""
+        with self.writer, self.lock, self.db:
+            if not self.history:
+                return 0
+            return sum(self._resolve(k, scope) for k, scope in conflict.candidates(self.db))
+
+    def _resolve(self, key, scope):
+        rows = conflict.editions(self.db, key)
+        winner = conflict.decide(scope, rows)
+        if winner is None:
+            return False
+        versions = [describe(scope, r) for r in rows]
+        k, ts, h = describe(scope, winner)
+        if k != key or any(v[:2] != (key, ts) for v in versions):
+            return False
+        if conflict.protected(self.db, key):
+            return False
+        for row, (_, _, old) in zip(rows, versions):
+            if old != h:
+                # No additional plaintext copy of a potentially sensitive value.
+                self.db.execute("INSERT OR IGNORE INTO reconciled VALUES(?,?,?)",
+                                (key, old, None if scope == "memories" else encode(row)))
+        if h != versions[0][2]:
+            if scope in ("graphNodes", "graphEdges"):
+                self.db.execute("INSERT OR IGNORE INTO native_edges VALUES(?,?)",
+                                (key, encode(rows[0])))
+            self._put(key, scope, ts, h, winner, "mesh:reconciled")
+        self.db.execute("DELETE FROM variants WHERE k=?", (key,))
+        return True
+
+    def _graph_tie(self, key, prior, peer, incoming, *, single_variant=False):
         current = self.db.execute(
             "SELECT body,scope FROM current_rows WHERE k=? AND hash=? AND scope IN ('graphEdges','graphNodes')",
             (key, prior)).fetchone()
@@ -221,7 +254,7 @@ class Journal:
         winner = adapter.preferred_graph(scope, existing, incoming)
         if winner is None:
             return False
-        if self.db.execute("SELECT 1 FROM variants WHERE k=?", (key,)).fetchone():
+        if not single_variant and self.db.execute("SELECT 1 FROM variants WHERE k=?", (key,)).fetchone():
             return False
         other = incoming if winner is existing else existing
         self.db.execute("INSERT OR IGNORE INTO graph_alternatives VALUES(?,?,?)",
@@ -318,8 +351,9 @@ class Journal:
                             self.db.execute("""DELETE FROM native_edges WHERE k=? AND EXISTS
                                 (SELECT 1 FROM current_rows WHERE k=? AND hash=?)""", (k,k,h))
                 unresolved = len(blocked)+rejected
+                revisit = {}
                 for key, local, other, peer, row in ties:
-                    if self._graph_tie(key, local, peer, row):
+                    if not self.history and self._graph_tie(key, local, peer, row):
                         continue
                     unresolved += 1
                     self.db.execute("INSERT OR IGNORE INTO collisions VALUES(?,?,?,?)",
@@ -327,6 +361,28 @@ class Journal:
                     self.db.execute("""INSERT OR IGNORE INTO variants
                         SELECT k,hash,?,? FROM current_rows WHERE k=? AND hash=?""",
                         (other, encode(row), key, local))
+                    if self.history:
+                        revisit.setdefault(key, []).append((local, peer, row))
+                for key, group in revisit.items():
+                    current = self.db.execute("SELECT scope,hash FROM current_rows WHERE k=?", (key,)).fetchone()
+                    if not current or any(local != current[1] for local, _, _ in group):
+                        continue
+                    if conflict.protected(self.db, key):
+                        continue
+                    if self._resolve(key, current[0]):
+                        unresolved -= len(group)
+                        if current[0] in ("graphEdges", "graphNodes"):
+                            for _, peer, row in group:
+                                if peer == LOCAL:
+                                    self.db.execute("""INSERT OR REPLACE INTO native_edges
+                                        SELECT k,? FROM current_rows WHERE k=? AND hash<>?""",
+                                        (encode(row), key, describe(current[0], row)[2]))
+                    elif len(group) == 1 and current[0] in ("graphNodes", "graphEdges"):
+                        local, peer, row = group[0]
+                        if self.db.execute("SELECT count(*) FROM variants WHERE k=?", (key,)).fetchone()[0] == 1:
+                            if self._graph_tie(key, local, peer, row, single_variant=True):
+                                self.db.execute("DELETE FROM variants WHERE k=?", (key,))
+                                unresolved -= 1
                 if checkpoint:
                     self._save(*checkpoint)
             return len(changes)+len(tombs), unresolved

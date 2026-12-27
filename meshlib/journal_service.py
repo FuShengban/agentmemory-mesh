@@ -251,6 +251,8 @@ def run(*, port=43119, api=transport.request, start=journal.START, token=None, h
         if history and not store.db.execute("SELECT 1 FROM history_flags WHERE name='prepared'").fetchone():
             raise Failure("history preflight required")
         store.offers_history = promote is not None
+        if history:
+            store.reconcile()
         with listener(store, token, port=port, ready=ready):
             daemon.STOP.unlink(missing_ok=True)
             daemon.PID.write_text(str(os.getpid()))
@@ -291,6 +293,47 @@ def run(*, port=43119, api=transport.request, start=journal.START, token=None, h
     return 0
 
 
+def acceptance(conn, token):
+    request = dict(v=replica.HISTORY_WIRE, start=journal.START)
+    head = rpc(conn, token, dict(request, op="head"))
+    reply = rpc(conn, token, dict(request, op="acceptance", epoch=head["epoch"]))
+    if (reply.get("epoch") != head["epoch"] or reply.get("start") != journal.START
+            or reply.get("v") != replica.HISTORY_WIRE
+            or not isinstance(reply.get("digest"), str) or not replica.valid_key(reply["digest"])
+            or not replica.integer(reply.get("blocked")) or type(reply.get("healthy")) is not bool):
+        raise Failure("invalid comparison reply")
+    return reply
+
+
+def compare_history():
+    """Query running peers, not just locally cached offsets. Do not write verification flags."""
+    peers = json.loads((state.ROOT / "journal-peers.json").read_text("utf-8-sig"))
+    if not isinstance(peers, list) or len(peers) != 3 or len(set(peers)) != 3:
+        raise Failure("expected three distinct peers")
+    hosts = [transport.endpoint(p) for p in peers]
+    token = (state.ROOT / "journal.key").read_text("ascii").strip()
+    if not token.isascii() or not token.isalnum() or not 32 <= len(token) <= 128 or token == transport.secret():
+        raise Failure("invalid journal key")
+    reports = []
+    for host in [None] + hosts:
+        try:
+            conn = (transport.Tailnet(host, port=PRIVATE_PORT, timeout=60) if host else
+                    http.client.HTTPConnection("127.0.0.1", 43119, timeout=60))
+            with closing(conn):
+                report = acceptance(conn, token)
+            reports.append(report)
+            print(host or "local", "digest", report["digest"][:16],
+                  "blocked rows", report["blocked"], "links healthy", report["healthy"])
+        except (Failure, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            print(host or "local", "comparison unavailable")
+    if len(reports) != 4 or len({r["epoch"] for r in reports}) != 4:
+        print("Four distinct journals not verified")
+        return 2
+    equal = len({r["digest"] for r in reports}) == 1
+    print("Mesh contents identical:", equal, "(native stores not compared)")
+    return 0 if equal and all(r["healthy"] and not r["blocked"] for r in reports) else 1
+
+
 def show():
     history=(state.ROOT/"history.active").is_file()
     database=state.ROOT/"history.sqlite" if history else DATABASE
@@ -298,6 +341,7 @@ def show():
         print("No journal history")
         return
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
         if history:
             print("history scopes:",dict(db.execute("SELECT scope,count(*) FROM current_rows GROUP BY scope")))
             print("review:",dict(db.execute("SELECT reason,count(*) FROM review GROUP BY reason")))
@@ -314,6 +358,14 @@ def show():
         print("native graph differences:", db.execute("SELECT count(*) FROM native_edges").fetchone()[0])
         print("preserved graph alternatives:", db.execute("SELECT count(*) FROM graph_alternatives").fetchone()[0])
         print("unresolved keys:", db.execute("SELECT count(DISTINCT k) FROM variants").fetchone()[0])
+        if history:
+            from . import conflict
+            ready, review = conflict.summary(db)
+            print("eligible for Mesh reconciliation:", ready)
+            print("needs review by scope:", review)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='reconciled'").fetchone():
+                print("preserved prior Mesh versions:", db.execute("SELECT count(*) FROM reconciled").fetchone()[0])
+            print("Peer pending/conflicts describe one pull, not four-way equality.")
         print("blocked crystals:", db.execute("SELECT count(DISTINCT k) FROM crystal_conflicts").fetchone()[0])
         print("Mesh-only crystal editions:", db.execute("SELECT count(*) FROM crystal_alternatives").fetchone()[0])
         print("historical peer conflicts:", db.execute("SELECT count(*) FROM collisions").fetchone()[0])
